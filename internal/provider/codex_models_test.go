@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
@@ -152,7 +153,7 @@ func TestCodexVersionPublished(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", t.TempDir())
 	t.Setenv("CODEX_HOME", "")
-	old, oldURL := codexExecutable, codexNpmLatest
+	old := codexExecutable
 	codexExecutable = func() string { return "" }
 	reset := func() {
 		codexPublishedCache.Lock()
@@ -161,7 +162,7 @@ func TestCodexVersionPublished(t *testing.T) {
 		codexVersionCache.at = time.Time{}
 		codexSeen = seenVersion{}
 	}
-	t.Cleanup(func() { codexExecutable, codexNpmLatest = old, oldURL; reset() })
+	t.Cleanup(func() { codexExecutable, codexAskInTests = old, false; reset() })
 	reset()
 	if got := codexVersion(); got != codexClientVersion {
 		t.Fatalf("a test binary asked npm: %s", got)
@@ -182,10 +183,19 @@ func TestCodexVersionPublished(t *testing.T) {
 	var asks atomic.Int32
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asks.Add(1)
+		if r.URL.Path != "/@openai/codex/latest" {
+			http.NotFound(w, r)
+			return
+		}
 		w.Write([]byte(answer))
 	}))
 	defer fake.Close()
-	codexNpmLatest = fake.URL + "/@openai/codex/latest"
+	// the registry set in magpie is asked, as a company mirror is (#8233)
+	if _, err := plugin.SetRegistry(fake.URL); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { plugin.SetRegistry("") })
+	codexAskInTests = true
 	for _, c := range []struct{ answer, want string }{
 		{`{"name":"@openai/codex","version":"9.1.0"}`, "9.1.0"},
 		{`{"version":"9.2.0-alpha.3"}`, codexClientVersion},
@@ -299,5 +309,14 @@ func TestCodexVersionNotRerun(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(runs); strings.Count(string(b), "x") != 1 {
 		t.Fatal("the npm codex was run")
+	}
+}
+
+// A magpie with no Codex to ask (in Docker: OoopsHh on X) asks for an
+// account's models as a Codex the ChatGPT backend lists GPT-6.2 and
+// Ultrafast to, which it does from 0.166.0 on.
+func TestCodexFallbackListsUltrafast(t *testing.T) {
+	if newerVersion(codexClientVersion, "0.166.0") != codexClientVersion {
+		t.Fatalf("models asked for as Codex %s, which is listed no Ultrafast", codexClientVersion)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -23,7 +24,11 @@ import (
 // ~/.gemini/antigravity/conversations/<conversation id>.db (Insiders uses
 // ~/.gemini/antigravity-insiders/conversations), written in WAL
 // mode while it runs. Its messages are encrypted at rest; the figures read
-// here are not. As Antigravity 2.23.0 on macOS writes them (yygutn's real
+// here are not. What was said is also written in plain text beside it,
+// brain/<conversation id>/.system_generated/logs/transcript_full.jsonl
+// (antigravityTranscript): the steps as agy CLI writes them, user turns,
+// replies, tool calls and their results, which the session viewer reads
+// (@yansheng1003 on X: it showed only the title and preview). As Antigravity 2.23.0 on macOS writes them (yygutn's real
 // rows on #2190; the app isn't installed on any machine magpie is tried on):
 //
 //	steps         idx, metadata BLOB, …: one row a step
@@ -130,10 +135,12 @@ func antigravityFilesIn(dir, goos string) []file {
 		if !stat(&f) {
 			continue
 		}
-		if fi, err := os.Stat(f.path + "-wal"); err == nil {
-			f.size += fi.Size()
-			if fi.ModTime().After(f.mod.Time()) {
-				f.mod = modOf(fi.ModTime())
+		for _, p := range []string{f.path + "-wal", antigravityTranscript(f.path)} {
+			if fi, err := os.Stat(p); err == nil {
+				f.size += fi.Size()
+				if fi.ModTime().After(f.mod.Time()) {
+					f.mod = modOf(fi.ModTime())
+				}
 			}
 		}
 		if r, ok := rows[id]; ok {
@@ -143,6 +150,26 @@ func antigravityFilesIn(dir, goos string) []file {
 		out = append(out, f)
 	}
 	return out
+}
+
+// antigravityTranscript is the plain-text transcript of the conversation
+// whose database is db: brain/<id>/.system_generated/logs/transcript_full.jsonl
+// in the same data folder (stable's, Insiders' or a WSL distro's), as
+// Antigravity 2.30 writes it. Its size and time are the session file's
+// too (antigravityFilesIn), so a step it adds reads the session again.
+func antigravityTranscript(db string) string {
+	id := strings.TrimSuffix(filepath.Base(db), ".db")
+	return filepath.Join(filepath.Dir(filepath.Dir(db)), "brain", id, ".system_generated", "logs", "transcript_full.jsonl")
+}
+
+// antigravityTranscriptOf reads the conversation whose database is db from
+// its transcript, as agy's; ErrNoTranscript when the app wrote none.
+func antigravityTranscriptOf(db string, keep func([]byte) bool, add func(bool, Part) bool) error {
+	p := antigravityTranscript(db)
+	if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+		return ErrNoTranscript
+	}
+	return agyTranscript(p, keep, add)
 }
 
 // antigravityCallFiles are the same databases as call sources.
@@ -444,10 +471,40 @@ func parseAntigravity(f file) *state {
 	}
 	for _, c := range calls {
 		s.saw(c.at, true)
-		s.use(dateOf(c.at), agAppModelOr(c.model), c.tokens)
+		s.useAt(c.at, agAppModelOr(c.model), c.tokens)
 		s.day(dateOf(c.at)).Replies++
 	}
+	agyToolUse(s, antigravityTranscript(f.path))
 	return s
+}
+
+// agyToolUse counts the tools and skills of the transcript at path (the
+// app's own, as agy writes it: its language server is agy's) on s: each
+// model step's tool calls and the skills they read (agyTools), and the
+// skills a prompt calls up (agyAskedSkills). A step written again counts
+// once. No transcript (an app before 2.30) counts none.
+func agyToolUse(s *state, path string) {
+	seen := map[int]bool{}
+	scanAt(path, 0, nil, func(b []byte, _, _ int64) bool {
+		var l agyLine
+		if json.Unmarshal(b, &l) != nil || l.Step == nil || seen[*l.Step] {
+			return true
+		}
+		at, err := time.Parse(time.RFC3339Nano, l.CreatedAt)
+		if err != nil {
+			return true
+		}
+		seen[*l.Step] = true
+		switch {
+		case l.Source == "USER_EXPLICIT" && l.Type == "USER_INPUT":
+			for _, k := range agyAskedSkills(l.Content) {
+				s.tool(at, "", k)
+			}
+		case l.Source == "MODEL" && l.Type == "PLANNER_RESPONSE":
+			agyTools(s, at, l)
+		}
+		return true
+	})
 }
 
 // agAppModelOr is the model a call is counted under: its generator's, else
@@ -472,8 +529,30 @@ func readAntigravityCalls(f file) (*callFile, bool) {
 		st.Calls = append(st.Calls, Call{
 			Agent: "antigravity", Time: c.at, Session: st.Session, Model: c.model, Tokens: c.tokens,
 			TTFT: t.ttft, Millis: t.millis,
-			Msg: st.str("antigravity:" + st.Session + ":" + strconv.FormatInt(c.step, 10)),
+			Msg: st.str(antigravityCallID(st.Session, c)),
 		})
 	}
 	return st, true
+}
+
+// antigravityCallID is the id a call counts once by over every file
+// (callsFor, and the Usage page's visibleLocal, keep the first file's
+// call of an id). A call whose step names the vendor's response id is
+// that response, whichever conversation's database holds it: a
+// subagent's call is written in its own database and in its parent's,
+// each under its own step, and was counted once for each
+// (Taytay_19891213 on X: 728 calls in a day where 424 were made).
+// antigravityRead already reads one response's steps in one database as
+// one call. A step with no response id is its own conversation's step.
+// Insiders' ids stay apart from stable's, as its sessions do
+// (antigravityInsiders).
+func antigravityCallID(session string, c agAppCall) string {
+	if c.response == "" {
+		return "antigravity:" + session + ":" + strconv.FormatInt(c.step, 10)
+	}
+	store := ""
+	if strings.HasPrefix(session, "insiders-") {
+		store = "insiders-"
+	}
+	return "antigravity:" + store + "response:" + c.response
 }

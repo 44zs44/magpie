@@ -12,6 +12,15 @@ endif
 VERSION ?= $(or $(shell git describe --tags --always --dirty 2>/dev/null | tr -cd 'A-Za-z0-9._+-'),dev)
 LDFLAGS  = -s -w -X main.version=$(VERSION)
 TAGS     = production
+# Tags every build of the binary takes. grpcnotrace: sigstore's Rekor v2
+# client links gRPC, whose request tracing (golang.org/x/net/trace) renders
+# its /debug pages with html/template. A reachable template Execute calls
+# reflect's MethodByName with a name the linker can't know, so it keeps
+# every exported method of every type it can reach. Without it (and with
+# protobuf v1.36.12) the CLI is about 7.7MB smaller; the GUI's Wails
+# bindings still reach such a call. magpie never runs gRPC, and nothing
+# serves the /debug pages the tracing registers (lean_test.go).
+LEAN     = grpcnotrace
 TARGETS  = darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64 android/arm64
 
 # The GUI links the platform webview through cgo, so it is built natively.
@@ -54,16 +63,16 @@ conpty-pair:
 OVERLAY = F=$$(sh build/darwin/footprint-overlay.sh .overlay) || exit 1;
 
 build:
-	$(OVERLAY) go build $$F -tags "$(TAGS)" -trimpath -ldflags="$(LDFLAGS)" -o magpie .
+	$(OVERLAY) go build $$F -tags "$(TAGS) $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o magpie .
 
 cli:
-	$(OVERLAY) CGO_ENABLED=0 go build $$F -tags nogui -trimpath -ldflags="$(LDFLAGS)" -o magpie .
+	$(OVERLAY) CGO_ENABLED=0 go build $$F -tags "nogui $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o magpie .
 
 build-release: assets-pack
-	$(OVERLAY) go build $$F -tags "$(TAGS) packedassets" -trimpath -ldflags="$(LDFLAGS)" -o magpie .
+	$(OVERLAY) go build $$F -tags "$(TAGS) packedassets $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o magpie .
 
 install:
-	go install -tags "$(TAGS)" -trimpath -ldflags="$(LDFLAGS)" .
+	go install -tags "$(TAGS) $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" .
 
 test:
 	go vet -tags "$(TAGS)" ./... && go test -tags "$(TAGS)" ./...
@@ -73,10 +82,15 @@ test:
 UI_TESTS = $(wildcard internal/gui/tests/*.test.cjs)
 # Files are independent and run in parallel; 1 diagnoses a flaky one.
 UI_TEST_CONCURRENCY ?= 2
+# A test that never ends fails after this, and its file's process exits
+# with it, browsers and all: one hung file once held a machine's suite
+# lock for 8h (#8534). The longest test seen in a whole suite under load
+# took ~10 minutes; a test's own timeout option still wins.
+UI_TEST_TIMEOUT ?= 1800000
 
 test-ui:
 	@test -n "$(UI_TESTS)" || { echo "no GUI tests found under internal/gui/tests" >&2; exit 1; }
-	node --test --test-concurrency=$(UI_TEST_CONCURRENCY) $(UI_TESTS)
+	node --test --test-concurrency=$(UI_TEST_CONCURRENCY) --test-timeout=$(UI_TEST_TIMEOUT) --test-force-exit $(UI_TESTS)
 
 # macOS bundle: menu bar app with no Dock icon (LSUIElement).
 app: build-release
@@ -92,6 +106,7 @@ app: build-release
 icons:
 	@go run build/icon/gen.go tray internal/gui/tray.png
 	@go run build/icon/gen.go tray-flap internal/gui/trayflap
+	@go run build/icon/gen.go tray-linux internal/gui/traylinux
 	@# Windows draws an app's icon to the edges of its square: the exe's
 	@# icon group (build/windows/winres.json) and the tray's .ico
 	@for s in 16 20 24 32 40 48 64 128 256; do \
@@ -125,7 +140,7 @@ release-cli: assets-pack conpty-pair
 	@$(OVERLAY) for t in $(TARGETS); do \
 		os=$${t%/*}; arch=$${t#*/}; ext=""; [ $$os = windows ] && ext=.exe; \
 		echo "  $$os/$$arch (cli)"; \
-		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build $$F -tags "nogui packedassets conptypair" -trimpath -ldflags="$(LDFLAGS)" -o dist/magpie-cli-$$os-$$arch$$ext . || exit 1; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build $$F -tags "nogui packedassets conptypair $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o dist/magpie-cli-$$os-$$arch$$ext . || exit 1; \
 	done
 
 # The desktop app for Windows: the system WebView2 needs no cgo, so both
@@ -145,7 +160,7 @@ release-windows: assets-pack conpty-pair
 	@for arch in amd64 arm64; do \
 		echo "  windows/$$arch (app)"; \
 		CGO_ENABLED=0 GOOS=windows GOARCH=$$arch go build -trimpath -buildvcs=false -ldflags="-s -w" -o internal/update/launcher-$$arch.com ./internal/update/launcher || exit 1; \
-		CGO_ENABLED=0 GOOS=windows GOARCH=$$arch go build -tags production,comlauncher,packedassets,conptypair -trimpath -ldflags="$(LDFLAGS) -H windowsgui" -o dist/magpie-windows-$$arch.exe . || exit 1; \
+		CGO_ENABLED=0 GOOS=windows GOARCH=$$arch go build -tags production,comlauncher,packedassets,conptypair,$(LEAN) -trimpath -ldflags="$(LDFLAGS) -H windowsgui" -o dist/magpie-windows-$$arch.exe . || exit 1; \
 	done; rm -f rsrc_windows_*.syso internal/update/launcher-*.com
 
 # The desktop app for Linux links GTK 3 and WebKitGTK 4.1 through cgo, so it
@@ -153,7 +168,7 @@ release-windows: assets-pack conpty-pair
 release-linux: assets-pack
 	@mkdir -p dist
 	@echo "  linux/$(shell go env GOARCH) (app)"
-	@go build -tags "$(TAGS) packedassets" -trimpath -ldflags="$(LDFLAGS)" -o dist/magpie-linux-$(shell go env GOARCH) .
+	@go build -tags "$(TAGS) packedassets $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o dist/magpie-linux-$(shell go env GOARCH) .
 
 clean:
 	rm -rf magpie magpie.exe magpie.app dist .overlay internal/gui/assets.zip rsrc_windows_*.syso internal/update/launcher-*.com internal/conptypair/amd64 internal/conptypair/arm64

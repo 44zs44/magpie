@@ -14,10 +14,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 func init() {
@@ -30,19 +32,74 @@ func init() {
 	}
 }
 
-// borrowEvery is how often KeepLinked reads the Remote magpies' Libraries.
-const borrowEvery = 10 * time.Minute
+// borrowEvery is how often the Remote magpies' Libraries are read, so a
+// prompt or skill changed there is here within it (frankittee on
+// Discord: at ten minutes, and never in magpie serve or magpie web, a
+// prompt edited on the remote looked as if it never came). A Library
+// that is still what was read last answers 304 (its ETag), and one sent
+// whole by an older magpie is taken in only when it changed (borrowSeen).
+var borrowEvery = time.Minute
 
-var lastBorrow time.Time
+var lastBorrow struct {
+	sync.Mutex
+	at time.Time
+}
 
 // keepBorrowed reads the Libraries of the Remote magpies switched on,
 // each borrowEvery.
 func keepBorrowed(ctx context.Context) {
-	if time.Since(lastBorrow) < borrowEvery {
+	lastBorrow.Lock()
+	if time.Since(lastBorrow.at) < borrowEvery {
+		lastBorrow.Unlock()
 		return
 	}
-	lastBorrow = time.Now()
+	lastBorrow.at = time.Now()
+	lastBorrow.Unlock()
 	UseRemoteLibraries(ctx)
+}
+
+// KeepBorrowing runs keepBorrowed every interval until ctx ends, for a
+// magpie that doesn't run KeepLinked (the app's): magpie serve, the
+// service and a container, and magpie web.
+func KeepBorrowing(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for ctx.Err() == nil {
+		keepBorrowed(ctx)
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+	}
+}
+
+// borrowSeen is, per Remote magpie, what its Library was when it was last
+// taken in: the remote's ETag, or the body's hash ("sum:…") from a magpie
+// that sends none. In memory only: a start, and the switch turned either
+// way, read it whole again.
+var borrowSeen = struct {
+	sync.Mutex
+	m map[string]string
+}{m: map[string]string{}}
+
+// takenIn counts the Libraries UseRemoteLibrary took in (Borrow), for
+// the tests: an unchanged one isn't.
+var takenIn atomic.Int64
+
+func seenBorrow(id string) string {
+	borrowSeen.Lock()
+	defer borrowSeen.Unlock()
+	return borrowSeen.m[id]
+}
+
+func setSeenBorrow(id, tag string) {
+	borrowSeen.Lock()
+	defer borrowSeen.Unlock()
+	if tag == "" {
+		delete(borrowSeen.m, id)
+	} else {
+		borrowSeen.m[id] = tag
+	}
 }
 
 // A Remote magpie's Library, used here (KoiLx0 on X: prompts and skills
@@ -90,13 +147,15 @@ const (
 // hooks and what each agent gets besides are this computer's; a skill
 // linked to a folder here comes as its files.
 func Shared() (*Bundle, error) {
+	// asked before the lock: it looks for the agents here
+	none := noAgentsShown()
 	mu.Lock()
 	defer mu.Unlock()
 	l, err := load()
 	if err != nil {
 		return nil, err
 	}
-	b := &Bundle{Instructions: Instructions{Agents: orNone(slices.Sorted(slices.Values(l.Instructions.Agents))), Active: l.Instructions.Active},
+	b := &Bundle{NoAgents: none, Instructions: Instructions{Agents: orNone(slices.Sorted(slices.Values(l.Instructions.Agents))), Active: l.firstOn(), Each: true},
 		Texts: map[string]string{}, MCP: []*Server{}, Skills: []*CarriedSkill{}}
 	for _, s := range l.Instructions.Sets {
 		if strings.HasPrefix(s.ID, borrowedPrefix) { // taken from a magpie: not passed on
@@ -133,6 +192,36 @@ func Shared() (*Bundle, error) {
 	return b, nil
 }
 
+// NoAgentsShown says the page shows no agent to tick a skill or the
+// shared prompts for (the gui package's gateway mode: a container, a NAS,
+// magpie web --gateway). Unset, a magpie with no agent here has none.
+var NoAgentsShown func() bool
+
+func noAgentsShown() bool {
+	if NoAgentsShown != nil {
+		return NoAgentsShown()
+	}
+	return len(givenHere("skills")) == 0 && len(givenHere("instructions")) == 0
+}
+
+// givenHere are the agents here a new skill ("skills") or the shared
+// prompts ("instructions") go to, as the page ticks them for one: those
+// with a place for them, less those the Agents page hides (#71). A
+// test's own.
+var givenHere = func(kind string) []string {
+	hidden := settings.Shared().AgentsHidden
+	var out []string
+	for _, t := range Targets() {
+		if slices.Contains(hidden, t.Agent.ID) {
+			continue
+		}
+		if kind == "skills" && t.Skills != "" || kind == "instructions" && t.Instructions != "" {
+			out = append(out, t.Agent.ID)
+		}
+	}
+	return out
+}
+
 // borrowedPrefix starts the id of a set taken from a Remote magpie.
 const borrowedPrefix = "remote-"
 
@@ -148,7 +237,7 @@ func (l *Library) borrowedSkill(name string) bool {
 // setID is the id a set of the remote id is kept under here.
 func setID(remote, set string) string {
 	h := sha256.Sum256([]byte(remote))
-	return borrowedPrefix + hex.EncodeToString(h[:3]) + "-" + set
+	return fixSetID(borrowedPrefix + hex.EncodeToString(h[:3]) + "-" + set) // a long one cut to a file's name
 }
 
 // skillSum is a skill's files and which of them run, as one hash.
@@ -181,6 +270,7 @@ func BorrowedOn() map[string]bool {
 // Library is read at once (UseRemoteLibraries); off, what was taken from
 // it and not changed since is taken out.
 func SetBorrow(id string, on bool) (*Result, error) {
+	setSeenBorrow(id, "")
 	if on {
 		return change(func(l *Library) error {
 			if !slices.Contains(l.BorrowOn, id) {
@@ -234,8 +324,10 @@ func (l *Library) dropBorrowed(id string, b *Bundle) {
 			continue
 		}
 		if l.hasSet(sid) && sum(l.setName(sid), setText(l.textPath(sid))) == got.Sets[sid] {
-			if sid == l.active() {
-				l.Instructions.Active = ""
+			// the only set on gone, the default one is on, as it was
+			// before each set had a switch
+			if s := l.instrSet(sid); s.On && len(l.onSets()) == 1 {
+				l.setFor(defaultSet).On = true
 			}
 			if l.kept == nil {
 				l.kept = newBackups()
@@ -277,8 +369,16 @@ type BorrowResult struct {
 // Borrow keeps the Library b of the Remote magpie id (called name) here,
 // as the notes above say.
 func Borrow(id, name string, b *Bundle) (*BorrowResult, error) {
+	b = b.withSetIDs()
 	if err := b.check(); err != nil {
 		return nil, err
+	}
+	// a magpie that shows no agent ticks its skills and prompts for none:
+	// here they go to the agents a new one would (a container's Library,
+	// fenglian980510 on X)
+	var skillsTo, promptsTo []string
+	if b.NoAgents {
+		skillsTo, promptsTo = givenHere("skills"), givenHere("instructions")
 	}
 	out := &BorrowResult{}
 	_, err := change(func(l *Library) error {
@@ -347,7 +447,11 @@ func Borrow(id, name string, b *Bundle) (*BorrowResult, error) {
 				out.Updated = append(out.Updated, "skill:"+s.Name)
 			} else {
 				// the agents the remote gives it to, only when it comes
-				l.Skills = append(l.Skills, &Skill{Name: s.Name, Agents: slices.Clone(orNone(s.Agents))})
+				to := orNone(s.Agents)
+				if b.NoAgents && len(s.Agents) == 0 {
+					to = orNone(skillsTo)
+				}
+				l.Skills = append(l.Skills, &Skill{Name: s.Name, Agents: slices.Clone(to)})
 				out.Added = append(out.Added, "skill:"+s.Name)
 			}
 			if err := os.Rename(filepath.Join(stage, s.Name), skillDir(s.Name)); err != nil {
@@ -407,10 +511,14 @@ func Borrow(id, name string, b *Bundle) (*BorrowResult, error) {
 			got.Sets[sid] = sum(label, text)
 		}
 		// the agents read nothing yet: the first set taken is what they read
-		if first != "" && setText(l.sharedPath()) == "" {
-			l.Instructions.Active = first
+		if first != "" && !l.onText() {
+			l.onAlone(first)
 			if len(l.Instructions.Agents) == 0 {
-				l.Instructions.Agents = slices.Clone(orNone(b.Instructions.Agents))
+				to := orNone(b.Instructions.Agents)
+				if b.NoAgents && len(b.Instructions.Agents) == 0 {
+					to = orNone(promptsTo)
+				}
+				l.Instructions.Agents = slices.Clone(to)
 			}
 		}
 		return nil
@@ -445,10 +553,26 @@ func setBorrowNote(id, note string) {
 // UseRemoteLibrary reads the Library of the Remote magpie id and keeps it
 // here (Borrow).
 func UseRemoteLibrary(ctx context.Context, id string) (*BorrowResult, error) {
-	body, name, err := provider.RemoteLibrary(ctx, id)
+	seen := seenBorrow(id)
+	tag := ""
+	if !strings.HasPrefix(seen, "sum:") {
+		tag = seen
+	}
+	body, name, etag, err := provider.RemoteLibrary(ctx, id, tag)
 	if err != nil {
 		setBorrowNote(id, err.Error())
 		return nil, err
+	}
+	if body == nil { // 304: still what was taken in last
+		return &BorrowResult{}, nil
+	}
+	now := etag
+	if now == "" {
+		h := sha256.Sum256(body)
+		now = "sum:" + hex.EncodeToString(h[:16])
+	}
+	if now == seen {
+		return &BorrowResult{}, nil
 	}
 	var b Bundle
 	if err := json.Unmarshal(body, &b); err != nil {
@@ -457,11 +581,14 @@ func UseRemoteLibrary(ctx context.Context, id string) (*BorrowResult, error) {
 		return nil, err
 	}
 	b.MCP = nil // its servers run there: the router's switch gives them
+	takenIn.Add(1)
 	r, err := Borrow(id, name, &b)
 	if err != nil {
+		setSeenBorrow(id, "")
 		setBorrowNote(id, err.Error())
 		return nil, err
 	}
+	setSeenBorrow(id, now)
 	note := ""
 	if len(r.Kept) > 0 {
 		note = "kept as yours: " + strings.Join(r.Kept, ", ")

@@ -31,7 +31,7 @@ func mediaMembers(ref, kind string) (provider.Group, []provider.Member, bool) {
 		if g, ms, ok := provider.KindGroup(kind, ref, servesKind(kind)); ok {
 			return g, ms, true
 		}
-		return provider.FindGroupAlso(ref, offChatList)
+		return provider.FindGroupAlso(ref, keptByMediaGroup(kind))
 	}
 	if !bareRef(ref) {
 		return provider.Group{}, nil, false
@@ -40,6 +40,21 @@ func mediaMembers(ref, kind string) (provider.Group, []provider.Member, bool) {
 		return g, ms, true
 	}
 	return provider.Group{}, nil, false
+}
+
+// keptByMediaGroup is FindGroupAlso's test for a model beside its provider's
+// chat picks. Select none has no media picks either, so its member is kept
+// only when servesKind says that provider still serves the model's own API.
+// A provider with chat picks keeps a media model the chat list leaves out,
+// as before.
+func keptByMediaGroup(kind string) func(p provider.Provider, model string) bool {
+	serves := servesKind(kind)
+	return func(p provider.Provider, model string) bool {
+		if p.ServesNone() {
+			return serves(p, model)
+		}
+		return offChatList(p, model)
+	}
 }
 
 // bareRef is whether ref names no provider: "embed-1", or a vendor's id
@@ -78,6 +93,21 @@ func servesKind(kind string) func(p provider.Provider, model string) bool {
 		}
 		return slices.ContainsFunc(p.PlanRetrieval(kind), func(m catalog.Model) bool { return is(m, model) })
 	}
+}
+
+// RetrievalModels are the embedding or rerank models, kind's, p serves
+// on /v1/embeddings or /v1/rerank by their own ids: those its fetched
+// list says are of that API (catalog.LiveServing), then those its preset
+// names (PlanRetrieval), each id once. They need no pick: the routes take
+// them as listed.
+func RetrievalModels(p provider.Provider, kind string) []catalog.Model {
+	ms := slices.Clone(catalog.LiveServing(p.ID, kind))
+	for _, m := range p.PlanRetrieval(kind) {
+		if !slices.ContainsFunc(ms, func(x catalog.Model) bool { return x.ID == m.ID }) {
+			ms = append(ms, m)
+		}
+	}
+	return ms
 }
 
 // retrievalKind is the kind of model an operation of serveRetrieval's is

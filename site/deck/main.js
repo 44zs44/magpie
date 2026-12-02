@@ -1,0 +1,1026 @@
+// usemagpie.ai/cards: every contributor's card in one deck, in WebGL
+// (cards.js deckPage serves the page; deck/build.mjs bundles this, with
+// three, into public/deck.js). Each card is a thin black metal plate with
+// card.js's own two sides (window.magpieCard), laid out four ways, and one
+// picked up to turn in the hand.
+//
+// Thousands of cards: every side is drawn small, without its picture,
+// into one atlas on the GPU, a row at a time, the rows nearest the reader
+// first; the few cards nearest the eye are drawn again at full size, with
+// the person's picture, and shown over their small ones.
+import * as THREE from "three";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const mix = (a, b, t) => a + (b - a) * t;
+const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+function seeded(s) {
+  let h = 1779033703 ^ s.length;
+  for (let i = 0; i < s.length; i++) { h = Math.imul(h ^ s.charCodeAt(i), 3432918353); h = (h << 13) | (h >>> 19); }
+  return () => { h = Math.imul(h ^ (h >>> 16), 2246822507); h = Math.imul(h ^ (h >>> 13), 3266489909); return ((h ^= h >>> 16) >>> 0) / 4294967296; };
+}
+
+const $ = (s) => document.querySelector(s);
+const words = JSON.parse($("#dk-data").textContent);
+const LI = Math.max(0, ["en", "zh", "ja"].indexOf(words.lang));
+
+// the page around the deck: the layout switch, the read-out and the
+// buttons for the card in the hand
+const modes = $(".dk-modes"), pill = modes.querySelector(".dk-pill"), read = $(".dk-read"), acts = $(".dk-acts");
+function placePill() {
+  const b = modes.querySelector('[aria-pressed="true"]');
+  if (!b || !b.offsetWidth) return;
+  pill.style.width = b.offsetWidth + "px";
+  pill.style.transform = `translateX(${b.offsetLeft}px)`;
+}
+const builds = (n) => (n === 1 ? words.builds[0] : words.builds[1].replace("{n}", String(n)));
+const ui = {
+  mode(m) { for (const b of modes.querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.m === m)); placePill(); },
+  at(c) {
+    read.querySelector(".dk-no").textContent = "No. " + String(c.no).padStart(4, "0");
+    read.querySelector(".dk-name").textContent = c.name;
+    read.querySelector(".dk-n").textContent = builds(c.n);
+  },
+  held(c) {
+    document.documentElement.classList.toggle("dk-held", !!c);
+    if (c) acts.querySelector("a").href = `/c/${encodeURIComponent(c.id)}`;
+  },
+};
+
+function off() { document.documentElement.classList.remove("dk-on"); }
+
+async function main() {
+  // card.js is a deferred script before this one; wait for it if not
+  if (!window.magpieCard) await new Promise((ok) => addEventListener("load", ok, { once: true }));
+  const MC = window.magpieCard;
+  const canvas = $("#dk-gl");
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "high-performance" });
+  } catch (e) {
+    return off();
+  }
+  document.documentElement.classList.add("dk-on");
+  for (const el of document.querySelectorAll(".dk-modes, .dk-find")) el.hidden = false;
+  const [list, bird] = await Promise.all([
+    fetch("/contributors/deck.json").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    MC.load("/img/magpie-small.svg"),
+  ]);
+  if (!list || !list.length) return off();
+  const deck = start(list, renderer, canvas, MC, bird);
+  wire(deck);
+}
+
+function start(cards, renderer, canvas, MC, bird) {
+  const N = cards.length;
+  // what each card's two sides say, in the page's language
+  const wordsOf = (c) => ({ role: c.t[LI] || c.t[0], contributor: words.contributor, built: words.built, since: words.since, releases: words.releases, more: words.more });
+  function artOf(c, face) {
+    const a = MC.art(c, wordsOf(c));
+    a.assets.bird = bird;
+    a.assets.face = face || null;
+    return a;
+  }
+
+  // ---- the card: 1 wide, as the printed card's 1000x631, corner 38 ----
+  const CW = 1, CH = 0.631, CR = 0.038, T = 0.011;
+  const shape = new THREE.Shape();
+  {
+    const w = CW / 2, h = CH / 2, r = CR;
+    shape.moveTo(-w + r, -h);
+    shape.lineTo(w - r, -h); shape.quadraticCurveTo(w, -h, w, -h + r);
+    shape.lineTo(w, h - r); shape.quadraticCurveTo(w, h, w - r, h);
+    shape.lineTo(-w + r, h); shape.quadraticCurveTo(-w, h, -w, h - r);
+    shape.lineTo(-w, -h + r); shape.quadraticCurveTo(-w, -h, -w + r, -h);
+  }
+  function face(z, flip) {
+    const g = new THREE.ShapeGeometry(shape, 6).toNonIndexed();
+    const p = g.attributes.position, uv = g.attributes.uv;
+    for (let i = 0; i < p.count; i++) uv.setXY(i, p.getX(i) / CW + 0.5, p.getY(i) / CH + 0.5);
+    if (flip) g.rotateY(Math.PI);
+    g.translate(0, 0, z);
+    return g;
+  }
+  const rim = new THREE.ExtrudeGeometry(shape, { depth: T, bevelEnabled: false, curveSegments: 6 });
+  rim.translate(0, 0, -T / 2);
+  // keep only the extrusion's sides
+  const sides = rim.groups.find((g) => g.materialIndex === 1);
+  const rimSides = new THREE.BufferGeometry();
+  for (const k of ["position", "normal", "uv"]) {
+    const a = rim.attributes[k], n = a.itemSize, out = new Float32Array(sides.count * n);
+    for (let i = 0; i < sides.count; i++) for (let j = 0; j < n; j++) out[i * n + j] = a.array[(sides.start + i) * n + j];
+    rimSides.setAttribute(k, new THREE.BufferAttribute(out, n));
+  }
+  const geo = mergeGeometries([face(T / 2 + 0.0004, false), face(-T / 2 - 0.0004, true), rimSides], true);
+  for (const k of Object.keys(geo.attributes)) if (!["position", "normal", "uv"].includes(k)) geo.deleteAttribute(k);
+
+  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+  renderer.toneMapping = THREE.NeutralToneMapping;
+  renderer.toneMappingExposure = 1.05;
+  const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+
+  // ---- the atlas: every side, small, in cells; a card's front then its
+  // back, side by side, so a row holds whole cards ----
+  const AT = Math.min(4096, renderer.capabilities.maxTextureSize);
+  let cols = 2;
+  for (;;) { const cw = Math.floor(AT / cols), ch = Math.floor(cw * CH); if (Math.ceil((2 * N) / cols) * ch <= AT || cols >= 512) break; cols += 2; }
+  const cellW = Math.floor(AT / cols), cellH = Math.floor(cellW * CH), rows = Math.ceil((2 * N) / cols), per = cols / 2;
+  const atlas = new THREE.DataTexture(null, AT, AT);
+  atlas.source.dataReady = false; // room on the GPU only; the rows are copied in
+  atlas.flipY = true;
+  atlas.magFilter = THREE.LinearFilter;
+  // a cell is as small as a card is far: no mipmaps, which would be made
+  // again over the whole atlas at each row, and bleed cell into cell
+  atlas.minFilter = THREE.LinearFilter;
+  atlas.generateMipmaps = false;
+  atlas.colorSpace = THREE.SRGBColorSpace;
+  atlas.anisotropy = aniso;
+  atlas.needsUpdate = true;
+  renderer.initTexture(atlas);
+  // one row is drawn here, then copied into its place
+  const stage = document.createElement("canvas");
+  stage.width = AT; stage.height = cellH;
+  const sx = stage.getContext("2d");
+  const stageTex = new THREE.CanvasTexture(stage);
+  const done = new Uint8Array(rows);
+  const fill = { row: -1, k: 0 };
+  const at0 = new THREE.Vector2();
+
+  const scene = new THREE.Scene();
+  const pm = new THREE.PMREMGenerator(renderer);
+  scene.environment = pm.fromScene(new RoomEnvironment(), 0.04).texture;
+  pm.dispose();
+  scene.environmentIntensity = 0.42;
+  scene.fog = new THREE.Fog(0x060607, 3.2, 9);
+  const camera = new THREE.PerspectiveCamera(34, 1, 0.05, 60);
+  const key = new THREE.PointLight(0xffffff, 1.6, 0, 1.2), amb = new THREE.AmbientLight(0xffffff, 0.15);
+  // the lights light both passes (FRONT, below)
+  for (const l of [key, amb]) { l.layers.enableAll(); scene.add(l); }
+
+  // each finish's edge: platinum's and gold's bright metal, black gold's
+  // black, as an anodized card's sides are (card.js light() for the page's)
+  const lin = (hex) => new THREE.Color(hex).toArray().map((v) => v.toFixed(4)).join(", ");
+  const RIM = { plat: 0xb4b5ba, black: 0x222224, gold: 0xb8955a };
+  const TIER = { plat: 0, black: 1, gold: 2 };
+  // per card: its two cells, how lit (1 = as is, lower = dimmed), and its
+  // finish (card.js tierOf: 0 platinum, 1 black gold, 2 gold), for its edge
+  const aCell = new THREE.InstancedBufferAttribute(new Float32Array(N * 4), 4);
+  const aTier = new THREE.InstancedBufferAttribute(new Float32Array(N).map((_, i) => TIER[MC.tierOf(cards[i])]), 1);
+  const aShade = new THREE.InstancedBufferAttribute(new Float32Array(N).fill(1), 1);
+  aShade.setUsage(THREE.DynamicDrawUsage);
+  for (let i = 0; i < N; i++) {
+    const f = 2 * i, b = 2 * i + 1;
+    aCell.setXYZW(i, f % cols, Math.floor(f / cols), b % cols, Math.floor(b / cols));
+  }
+  geo.setAttribute("aCell", aCell);
+  geo.setAttribute("aShade", aShade);
+  geo.setAttribute("aTier", aTier);
+  const grid = new THREE.Vector2(AT / cellW, AT / cellH), inset = new THREE.Vector2(1.5 / cellW, 1.5 / cellH);
+  function patch(m, side) {
+    m.onBeforeCompile = (s) => {
+      s.uniforms.uGrid = { value: grid };
+      s.uniforms.uInset = { value: inset };
+      s.vertexShader = s.vertexShader
+        .replace("#include <common>", "#include <common>\nattribute vec4 aCell;\nattribute float aShade;\nattribute float aTier;\nvarying float vShade;\nvarying float vTier;\nuniform vec2 uGrid;\nuniform vec2 uInset;")
+        .replace("#include <uv_vertex>", "#include <uv_vertex>\nvShade = aShade;\nvTier = aTier;" + (side ? `\n#ifdef USE_MAP\nvMapUv = (aCell.${side} + uInset + vMapUv * (1.0 - 2.0 * uInset)) / uGrid;\n#endif` : ""));
+      s.fragmentShader = s.fragmentShader
+        .replace("#include <common>", "#include <common>\nvarying float vShade;\nvarying float vTier;")
+        .replace("#include <dithering_fragment>", "gl_FragColor.rgb *= vShade;\n#include <dithering_fragment>");
+      // the edge in its card's metal
+      if (!side) s.fragmentShader = s.fragmentShader.replace("vec4 diffuseColor = vec4( diffuse, opacity );", `vec4 diffuseColor = vec4( vTier > 1.5 ? vec3(${lin(RIM.gold)}) : vTier > .5 ? vec3(${lin(RIM.black)}) : vec3(${lin(RIM.plat)}), opacity );`);
+    };
+    m.customProgramCacheKey = () => "deck-" + side;
+  }
+  const faceMat = (map) => new THREE.MeshPhysicalMaterial({ map, roughness: 0.55, metalness: 0.1, clearcoat: 0.8, clearcoatRoughness: 0.3 });
+  const mFront = faceMat(atlas), mBack = faceMat(atlas);
+  const mRim = new THREE.MeshPhysicalMaterial({ color: 0xb4b5ba, metalness: 1, roughness: 0.28 });
+  patch(mFront, "xy"); patch(mBack, "zw"); patch(mRim, "");
+  const mesh = new THREE.InstancedMesh(geo, [mFront, mBack, mRim], N);
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+
+  // The card in the hand is drawn in a pass of its own, after the deck and
+  // over it (layer FRONT, the depth cleared between). Held before the eye it
+  // is nearer than every card on the table, but a turn puts its far edge as
+  // deep as half its width, up to 0.45, and 翻阅's pile on a wide screen is
+  // only ~0.4 behind it: drawn in one depth, the pile cut through it. It
+  // stays in front on its way back, until it lies in its place again.
+  const FRONT = 1;
+  let lifted = -1;
+  // it is drawn from the atlas, as the deck draws it, until its full-size
+  // drawing is ready (its picture can take a while)
+  const geo1 = geo.clone();
+  geo1.setAttribute("aCell", new THREE.InstancedBufferAttribute(new Float32Array(4), 4));
+  geo1.setAttribute("aShade", new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
+  geo1.setAttribute("aTier", new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
+  const one = new THREE.InstancedMesh(geo1, [mFront, mBack, mRim], 1);
+  one.frustumCulled = false;
+  one.layers.set(FRONT);
+  one.visible = false;
+  scene.add(one);
+
+  // ---- the cards nearest the eye, drawn at full size with their pictures ----
+  const faces = new Map(); // i -> picture, null when there is none, or a promise
+  function faceOf(i) {
+    if (faces.has(i)) return faces.get(i);
+    const c = cards[i];
+    if (!c.pic) { faces.set(i, null); return null; }
+    const p = MC.load(c.pic, true).then((im) => { const g = im ? MC.portrait(im) : null; faces.set(i, g); return g; });
+    faces.set(i, p);
+    return p;
+  }
+  const big = new Map(); // i -> { w, tex: [front, back] }, oldest first
+  const BIG = 28;
+  function drawBig(i, w) {
+    const f = faceOf(i);
+    if (f && typeof f.then === "function") return false;
+    const a = artOf(cards[i], f), h = Math.round((w * a.H) / a.W), k = w / a.W;
+    const tex = [0, 1].map((s) => {
+      const cv = document.createElement("canvas");
+      cv.width = w; cv.height = h;
+      const x = cv.getContext("2d");
+      x.setTransform(k, 0, 0, k, 0, 0);
+      if (s) a.back(x); else a.front(x);
+      const t = new THREE.CanvasTexture(cv);
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.anisotropy = aniso;
+      return t;
+    });
+    // which of each side is foil (card.js's foil), for the foil's light
+    const mw = Math.min(w, 1024), mk = mw / a.W;
+    const mask = MC.GLSL ? [0, 1].map((s) => {
+      const cv = document.createElement("canvas");
+      cv.width = mw; cv.height = Math.round((mw * a.H) / a.W);
+      const x = cv.getContext("2d");
+      x.setTransform(mk, 0, 0, mk, 0, 0);
+      a.foil(x, s);
+      const t = new THREE.CanvasTexture(cv);
+      t.anisotropy = aniso;
+      return t;
+    }) : [];
+    const was = big.get(i);
+    if (was) { big.delete(i); for (const t of [...was.tex, ...was.mask]) t.dispose(); }
+    big.set(i, { w, tex, mask, a });
+    while (big.size > BIG) {
+      const [j, o] = big.entries().next().value;
+      if (pool.some((m) => m.userData.i === j)) { big.delete(j); big.set(j, o); continue; }
+      big.delete(j);
+      for (const t of [...o.tex, ...o.mask]) t.dispose();
+    }
+    return true;
+  }
+  const plain = geo.clone();
+  plain.deleteAttribute("aCell"); plain.deleteAttribute("aShade");
+  const blank = new THREE.DataTexture(new Uint8Array([13, 13, 15, 255]), 1, 1);
+  blank.needsUpdate = true;
+  // a full-size card's foil: card.js's light over its face, the eye and
+  // the key light given in that side's own units (as card.js's lights)
+  function foiled(m) {
+    const u = { uFoil: { value: blank }, uEye: { value: new THREE.Vector3() }, uLit: { value: new THREE.Vector3() }, uCa: { value: new THREE.Vector2() }, uCb: { value: new THREE.Vector2() }, uSize: { value: new THREE.Vector2(1000, 631) }, uOn: { value: 0 }, uMetal: { value: 0 } };
+    m.userData.foil = u;
+    if (!MC.GLSL) return m;
+    m.onBeforeCompile = (s) => {
+      Object.assign(s.uniforms, u);
+      s.fragmentShader = s.fragmentShader
+        .replace("#include <common>", "#include <common>\nuniform sampler2D uFoil;\nuniform vec3 uEye, uLit;\nuniform vec2 uCa, uCb, uSize;\nuniform float uOn, uMetal;\n" + MC.GLSL)
+        .replace("#include <tonemapping_fragment>", "#ifdef USE_MAP\nif (uOn > .5) { vec3 fc = foilLight(texture2D(uFoil, vMapUv), vec2(vMapUv.x, 1. - vMapUv.y) * uSize, uEye, uLit, uCa, uCb, uMetal); gl_FragColor.rgb += fc * fc * diffuse; }\n#endif\n#include <tonemapping_fragment>");
+    };
+    m.customProgramCacheKey = () => "deck-foil";
+    return m;
+  }
+  const inv = new THREE.Matrix4(), eyeV = new THREE.Vector3(), litV = new THREE.Vector3();
+  // where p (world) is to side s of a card with matrix mw, in card units:
+  // from its top left, y down, z out of that side
+  function sideUnits(out, p, s, a) {
+    out.copy(p).applyMatrix4(inv);
+    if (s) out.x = -out.x, out.z = -out.z;
+    const k = a.W / CW;
+    return out.set((out.x + CW / 2) * k, (CH / 2 - out.y) * k, out.z * k);
+  }
+  const POOL = 12;
+  const pool = Array.from({ length: POOL }, () => {
+    const m = new THREE.Mesh(plain, [foiled(faceMat(blank)), foiled(faceMat(blank)), mRim.clone()]);
+    m.material[2].onBeforeCompile = () => {};
+    m.material[2].customProgramCacheKey = () => "rim";
+    m.matrixAutoUpdate = false;
+    m.visible = false;
+    m.userData.i = -1;
+    scene.add(m);
+    return m;
+  });
+
+  // ---- the motion: each card springs toward where its layout wants it ----
+  const P = cards.map(() => new THREE.Vector3(0, -3, -2)), V = cards.map(() => new THREE.Vector3());
+  const Q = cards.map(() => new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0)));
+  const S = new Float32Array(N).fill(1), SH = new Float32Array(N).fill(0);
+  const due = new Float32Array(N); // when a card starts toward a new layout
+  const pin = new Uint8Array(N); // 1: in its place, moving with its layout
+  const H = new Float32Array(N); // under the pointer: 0 to 1
+  // leaving its place: which way, and how far still to go before it turns
+  const EX = cards.map(() => new THREE.Vector3()), ex = new Float32Array(N);
+  // where its layout had it last frame (tok: for the layout it has now), so
+  // one on its way moves with the layout as well as toward its place: a
+  // turning sky or a running wheel leaves it no way behind
+  const TP = cards.map(() => new THREE.Vector3()), TQ = cards.map(() => new THREE.Quaternion()), tok = new Uint8Array(N);
+  // one on its way that has come no nearer its place for a while (stall,
+  // and the nearest it got, GD) goes out of sight where it is (gone), and
+  // comes back at its place
+  const stall = new Float32Array(N), gone = new Uint8Array(N), GD = new Float32Array(N).fill(Infinity);
+  const jit = cards.map((c) => { const r = seeded(c.id); return [r() * 2 - 1, r() * 2 - 1, r() * 2 - 1]; });
+
+  const state = { mode: "book", f: 0, ft: 0, fv: 0, held: -1, hover: -1, t: 0, narrow: false, aspect: 1, solo: false, hand: 0 };
+  const tmpE = new THREE.Euler(), tmpQ = new THREE.Quaternion(), tmpQ2 = new THREE.Quaternion(), tmpV = new THREE.Vector3(), tmpV2 = new THREE.Vector3(), tmpM = new THREE.Matrix4();
+  const out = { p: new THREE.Vector3(), q: new THREE.Quaternion(), s: 1, sh: 1 };
+  const qe = (x, y, z) => out.q.setFromEuler(tmpE.set(x, y, z));
+  const X = new THREE.Vector3(1, 0, 0), Z = new THREE.Vector3(0, 0, 1);
+
+  const cam = { p: new THREE.Vector3(0, 0.4, 3), at: new THREE.Vector3(), pt: new THREE.Vector3(0, 0.4, 3), att: new THREE.Vector3(), fov: 34, fovt: 34, fogt: [3.2, 9] };
+  // the sky's size: as many cards as there are, a galaxy the same width
+  const skyR = 2.75, skyS = clamp(0.34 * Math.sqrt(300 / N), 0.06, 0.34);
+
+  const L = {
+    // a book of cards on a table: the next card face up on the right, the
+    // one just read turned over onto the left, its back up, so the left
+    // page always says what the person before built
+    book: {
+      cam(n) { return n ? [[0, 2.45, 1.3], [0, 0, 0.1], 40, [2.6, 6]] : [[0, 1.62, 0.92], [0, 0, 0.05], 38, [2.4, 5]]; },
+      at(i) {
+        const n = state.narrow, g = n ? 0.36 : 0.58, K = 36, lay = 0.0042;
+        const u = clamp(state.f - i, 0, 1); // 0: still to read, 1: turned over
+        const dd = u >= 1 ? state.f - 1 - i : i - state.f;
+        const y = (K - clamp(dd, 0, K)) * lay;
+        const a = u * Math.PI, sway = (1 - Math.sin(a)) * Math.min(clamp(dd, 0, 8), 8) / 8;
+        const flat = tmpQ.setFromEuler(tmpE.set(-Math.PI / 2, 0, jit[i][2] * 0.035 * sway));
+        const lift = Math.max(y, K * lay * Math.min(1, u * 8, (1 - u) * 8)) + g * Math.sin(a);
+        if (n) {
+          // a flip pad: from the pile near you over to the one beyond, half
+          // turning in its own plane on the way so its back reads the right
+          // way up. Every turning card lies in a plane through the hinge, so
+          // two never cross as long as none reaches the hinge: the card goes
+          // out as far from it as its turn needs
+          const e = 0.5 * Math.abs(Math.sin(u * Math.PI)) + (CH / 2) * Math.abs(Math.cos(u * Math.PI));
+          const r = g + e - CH / 2;
+          out.p.set(jit[i][0] * 0.008 * sway, lift + (r - g) * Math.sin(a), r * Math.cos(a));
+          out.q.setFromAxisAngle(X, -a).multiply(flat);
+          if (u > 0) out.q.multiply(tmpQ2.setFromAxisAngle(Z, u * Math.PI));
+        } else {
+          // a book: from the right page over the spine to the left
+          out.p.set(g * Math.cos(a) + jit[i][0] * 0.008 * sway, lift, jit[i][1] * 0.008 * sway);
+          out.q.setFromAxisAngle(Z, a).multiply(flat);
+        }
+        // a pile shows its top few dozen; those under them stay put
+        out.s = dd > K + 4 ? 0.0001 : 1;
+        out.sh = dd > 12 ? 0.5 : 1;
+      },
+      // which comes in first: a pile is laid from the bottom up (a card
+      // can't get under one already in its place), the page turning last
+      rank(i) {
+        const u = clamp(state.f - i, 0, 1), dd = u >= 1 ? state.f - 1 - i : i - state.f;
+        return u > 0 && u < 1 ? 41 : 40 - clamp(dd, 0, 40);
+      },
+    },
+    // a rotary file: the cards stand on a drum, the one up front faces you,
+    // those after lean in close behind it, those before have fallen forward
+    wheel: {
+      cam(n) { return n ? [[0.55, 0.9, 3.3], [0, 0.2, 0], 36, [2.8, 6]] : [[1.25, 0.72, 2.5], [0.05, 0.2, 0], 34, [2.4, 5]]; },
+      at(i) {
+        const d = i - state.f;
+        const a = d >= 0 ? -clamp(Math.min(d, 1) * 0.16 + Math.max(d - 1, 0) * 0.1, 0, 1.8) : clamp(Math.min(-d, 1) * 0.95 + Math.max(-d - 1, 0) * 0.06, 0, 1.75);
+        const rr = 0.12 + CH / 2;
+        out.p.set(0, Math.cos(a) * rr - 0.25, Math.sin(a) * rr);
+        qe(a, 0, 0);
+        out.s = Math.abs(d) > 18 ? 0.0001 : 1;
+        out.sh = 1 - clamp((Math.abs(d) - 6) / 14, 0, 0.6);
+      },
+    },
+    // a dealer's spread across a table, each card a sliver over the next,
+    // the one at your hand drawn out of the line
+    spread: {
+      cam(n) { return n ? [[0, 2.3, 2.7], [0, 0, 0.15], 40, [2.8, 6.5]] : [[0, 1.55, 2.2], [0, 0, 0.12], 34, [2.4, 6]]; },
+      at(i) {
+        const d = i - state.f, ad = Math.abs(d), gap = state.narrow ? 0.085 : 0.11;
+        const x = Math.sign(d) * (Math.min(ad, 1) * 0.42 + Math.max(ad - 1, 0) * gap);
+        const lift = Math.max(0, 1 - ad), tilt = lift * 0.62;
+        // its near edge, tilted down, stays over the cards beside it
+        const up = Math.max(lift * 0.16, (CH / 2) * Math.sin(tilt) + T * 1.3 * Math.min(1, lift * 6));
+        out.p.set(x, -0.0006 * d + up, -x * x * 0.09 + lift * 0.3);
+        qe(-Math.PI / 2 + tilt, 0, -x * 0.18);
+        out.s = ad > 60 ? 0.0001 : 1;
+        out.sh = 1 - clamp((ad - 8) / 30, 0, 0.7);
+      },
+      // each card lies under the one before it, so the line is dealt from
+      // its far end back, and the one drawn out comes last
+      rank(i) {
+        const d = i - state.f;
+        return Math.abs(d) < 1 ? 41 : 40 * clamp((60 - d) / 120, 0, 1);
+      },
+    },
+    // every card at once: a slow galaxy, the first credited at its heart
+    sky: {
+      cam(n) { return n ? [[0, 7.4, 6.6], [0, 0, 0.3], 44, [6, 15]] : [[0, 4.1, 3.9], [0, -0.2, 0.3], 40, [4, 10]]; },
+      at(i) {
+        const r = skyR * Math.sqrt((i + 0.6) / N) * (state.narrow ? 0.9 : 1), a = i * 2.39996323 + state.t * 0.035 + state.f * 0.04;
+        out.p.set(Math.cos(a) * r, Math.sin(i * 0.7 + state.t * 0.6) * 0.03, Math.sin(a) * r);
+        qe(-0.95, 0, jit[i][2] * 0.18);
+        out.s = skyS; out.sh = 1;
+      },
+    },
+  };
+
+  // ---- no card passes through another ----
+  // A card in its place moves with its layout, and no layout has two cards
+  // cross at any point of the deck (deck.browser.mjs checks each). A card
+  // on its way somewhere is a box a hair thick: wherever it would cut into
+  // another, it is pushed out the shortest way (the separating axis test of
+  // two boxes), and stops going that way. Two cards near parallel may pass:
+  // that is a pile closing up, not one card cutting another.
+  const AX = new Float32Array(N * 9), ord = [], pairs = [];
+  const HT = 0.0003, PAR = 0.05;
+  function axesOf(i) {
+    const { x, y, z, w } = Q[i], o = i * 9;
+    AX[o] = 1 - 2 * (y * y + z * z); AX[o + 1] = 2 * (x * y + w * z); AX[o + 2] = 2 * (x * z - w * y);
+    AX[o + 3] = 2 * (x * y - w * z); AX[o + 4] = 1 - 2 * (x * x + z * z); AX[o + 5] = 2 * (y * z + w * x);
+    AX[o + 6] = 2 * (x * z + w * y); AX[o + 7] = 2 * (y * z - w * x); AX[o + 8] = 1 - 2 * (x * x + y * y);
+  }
+  // the pair under test: offsets into AX, half sizes, centre to centre
+  let oa = 0, ob = 0, a0 = 0, a1 = 0, b0 = 0, b1 = 0, tx = 0, ty = 0, tz = 0, deep = 0, Lx = 0, Ly = 0, Lz = 0;
+  function axis(lx, ly, lz) {
+    const len = Math.hypot(lx, ly, lz);
+    if (len < 1e-6) return true; // edges parallel: the faces' axes decide
+    lx /= len; ly /= len; lz /= len;
+    const A = AX;
+    const ra = a0 * Math.abs(A[oa] * lx + A[oa + 1] * ly + A[oa + 2] * lz) + a1 * Math.abs(A[oa + 3] * lx + A[oa + 4] * ly + A[oa + 5] * lz) + HT * Math.abs(A[oa + 6] * lx + A[oa + 7] * ly + A[oa + 8] * lz);
+    const rb = b0 * Math.abs(A[ob] * lx + A[ob + 1] * ly + A[ob + 2] * lz) + b1 * Math.abs(A[ob + 3] * lx + A[ob + 4] * ly + A[ob + 5] * lz) + HT * Math.abs(A[ob + 6] * lx + A[ob + 7] * ly + A[ob + 8] * lz);
+    const dt_ = tx * lx + ty * ly + tz * lz, d = ra + rb - Math.abs(dt_);
+    if (d <= 0) return false;
+    if (d < deep) { deep = d; const s = dt_ < 0 ? -1 : 1; Lx = lx * s; Ly = ly * s; Lz = lz * s; }
+    return true;
+  }
+  // how deep a cuts into b, with the way out (from a toward b) in L; -1: clear
+  function sat(a, b) {
+    oa = a * 9; ob = b * 9;
+    const A = AX;
+    const cx = A[oa + 7] * A[ob + 8] - A[oa + 8] * A[ob + 7], cy = A[oa + 8] * A[ob + 6] - A[oa + 6] * A[ob + 8], cz = A[oa + 6] * A[ob + 7] - A[oa + 7] * A[ob + 6];
+    if (cx * cx + cy * cy + cz * cz < PAR * PAR) return -1;
+    a0 = (CW / 2) * S[a]; a1 = (CH / 2) * S[a]; b0 = (CW / 2) * S[b]; b1 = (CH / 2) * S[b];
+    tx = P[b].x - P[a].x; ty = P[b].y - P[a].y; tz = P[b].z - P[a].z;
+    deep = Infinity;
+    for (let k = 0; k < 9; k += 3) if (!axis(A[oa + k], A[oa + k + 1], A[oa + k + 2]) || !axis(A[ob + k], A[ob + k + 1], A[ob + k + 2])) return -1;
+    for (let i = 0; i < 9; i += 3) for (let j = 0; j < 9; j += 3) {
+      const ux = A[oa + i], uy = A[oa + i + 1], uz = A[oa + i + 2], vx = A[ob + j], vy = A[ob + j + 1], vz = A[ob + j + 2];
+      if (!axis(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)) return -1;
+    }
+    return deep;
+  }
+  // room around each pair found, so a push within it meets no card unseen
+  const GAP = 0.05, PX = new Float32Array(N * 3);
+  function collide() {
+    ord.length = 0;
+    let moving = false;
+    // the card in the hand is drawn over the deck in a pass of its own, so it
+    // never shows through another, and nothing pushes it off its way
+    for (let i = 0; i < N; i++) if (S[i] > 0.02 && i !== lifted) { ord.push(i); if (!pin[i]) moving = true; }
+    if (!moving) return;
+    for (const i of ord) axesOf(i);
+    // a push can carry one past the pairs found before it: once one has
+    // gone further than the room they were found with, they are found again
+    for (let round = 0; ; round++) {
+      for (const i of ord) { PX[i * 3] = P[i].x; PX[i * 3 + 1] = P[i].y; PX[i * 3 + 2] = P[i].z; }
+      findPairs();
+      if (round === 4) break;
+      push();
+      let far = 0;
+      for (const i of ord) far = Math.max(far, (P[i].x - PX[i * 3]) ** 2 + (P[i].y - PX[i * 3 + 1]) ** 2 + (P[i].z - PX[i * 3 + 2]) ** 2);
+      if (far < (GAP / 2) ** 2) break;
+    }
+    shrinkStuck();
+  }
+  function findPairs() {
+    ord.sort((a, b) => P[a].x - P[b].x);
+    pairs.length = 0;
+    // the sweep stops past the widest card's reach, not the next one's: a
+    // small card further on must not hide a big one beyond it
+    let rm = 0;
+    for (const i of ord) rm = Math.max(rm, S[i]);
+    // and pairs a push could still bring together this frame
+    rm = 0.6 * rm + 0.01 + GAP;
+    for (let x = 0; x < ord.length; x++) {
+      const a = ord[x], ra = 0.6 * S[a] + 0.01;
+      for (let y = x + 1; y < ord.length; y++) {
+        const b = ord[y], rb = 0.6 * S[b] + 0.01;
+        if (P[b].x - P[a].x > ra + rm) break;
+        if (pin[a] && pin[b]) continue;
+        if (P[a].distanceToSquared(P[b]) > (ra + rb + GAP) ** 2) continue;
+        pairs.push(a, b);
+      }
+    }
+  }
+  function push() {
+    for (let it = 0; it < 6; it++) {
+      let hit = false;
+      for (let k = 0; k < pairs.length; k += 2) {
+        const a = pairs[k], b = pairs[k + 1], d = sat(a, b);
+        if (d < 0) continue;
+        hit = true;
+        // the one nearer its place goes on; the other gives way. Pushed
+        // half each, two on their way could hold each other off for good
+        let wa = pin[a] ? 0 : 1, wb = pin[b] ? 0 : 1;
+        if (wa && wb) { if (P[a].distanceToSquared(TP[a]) < P[b].distanceToSquared(TP[b])) wa = 0; else wb = 0; }
+        const m = d + 0.0004;
+        tmpV.set(Lx, Ly, Lz);
+        if (wa) { P[a].addScaledVector(tmpV, -m); const v = V[a].dot(tmpV); if (v > 0) V[a].addScaledVector(tmpV, -v); }
+        if (wb) { P[b].addScaledVector(tmpV, m); const v = V[b].dot(tmpV); if (v < 0) V[b].addScaledVector(tmpV, -v); }
+      }
+      if (!hit) break;
+    }
+  }
+  function shrinkStuck() {
+    // one still caught between two others gives way by growing smaller
+    // for the moment, never by passing through: out of sight if need be,
+    // and then it comes back at its place
+    for (let k = 0; k < pairs.length; k += 2) {
+      const a = pairs[k], b = pairs[k + 1];
+      if (S[a] <= 0.02 || S[b] <= 0.02) continue;
+      while (sat(a, b) >= 0) {
+        const c = pin[a] ? b : pin[b] ? a : S[a] < S[b] ? a : b;
+        S[c] *= 0.8;
+        if (S[c] <= 0.02) { S[c] = 0.01; break; }
+      }
+    }
+  }
+
+  // the way into or out of a card's place: off the drum along it, else up.
+  // A card leaves that way before it turns, and comes in that way once
+  // lined up, so it never turns among the cards beside it
+  function wayOf(m, q, dir) { dir.set(0, 1, 0); if (m === "wheel") dir.applyQuaternion(q); return dir; }
+  const wayLen = (m, s) => (m === "wheel" ? 0.7 : 0.62) * Math.max(s, 0.1);
+  function leave(i, m) { if (pin[i] && S[i] > 0.03) { wayOf(m, Q[i], EX[i]); ex[i] = wayLen(m, S[i]); } }
+
+  // the held card, before the eye
+  const hand = { q: new THREE.Quaternion(), w: new THREE.Vector2(), flip: 0, ft: 0 };
+  function heldAt() {
+    const fwd = tmpV.copy(cam.at).sub(camera.position).normalize();
+    const dist = state.narrow ? 1.55 : 1.45;
+    out.p.copy(camera.position).addScaledVector(fwd, dist);
+    out.p.addScaledVector(tmpV.set(0, 1, 0).applyQuaternion(camera.quaternion), state.narrow ? 0.06 : 0.04);
+    out.q.copy(camera.quaternion).multiply(hand.q).multiply(tmpQ.setFromAxisAngle(tmpV.set(0, 1, 0), hand.flip * Math.PI));
+    const vh = 2 * dist * Math.tan((camera.fov * Math.PI) / 360), vw = vh * camera.aspect;
+    out.s = Math.min(0.9, (vw * 0.84) / CW, (vh * 0.5) / CH);
+    out.sh = 1;
+  }
+
+  // each layout names the width that has to show; a tall screen backs the
+  // camera off to fit it
+  const FIT = { book: [2.25, 1.05], wheel: [1.3, 1.05], spread: [2.2, 1.04], sky: [skyR * 2.5, skyR * 2 * 0.8] };
+  function aim() {
+    const m = state.mode, [p, at, fov, fog] = L[m].cam(state.narrow);
+    cam.att.set(...at); cam.fovt = fov;
+    const off = new THREE.Vector3(...p).sub(cam.att), d = off.length();
+    const need = FIT[m][state.narrow ? 1 : 0] / 2 / 0.9 / (Math.tan((fov * Math.PI) / 360) * state.aspect);
+    const k = Math.max(1, need / d);
+    cam.pt.copy(cam.att).addScaledVector(off, k);
+    cam.fogt = [fog[0] * k, fog[1] * k];
+  }
+  function setMode(m, quiet) {
+    if (!L[m]) return;
+    for (let i = 0; i < N; i++) leave(i, state.mode);
+    state.mode = m;
+    const now = state.t, f = state.f;
+    const rank = L[m].rank || ((i) => Math.min(Math.abs(i - f), 30));
+    for (let i = 0; i < N; i++) due[i] = quiet || still ? now : now + rank(i) * (L[m].rank ? 0.013 : 0.018);
+    pin.fill(0); tok.fill(0); stall.fill(0);
+    aim();
+    ui.mode(m);
+    state.motion = Infinity; // until the next frame measures it
+  }
+
+  // ---- input ----
+  // which card is under the pointer: the ray against each card's plane
+  const ray = new THREE.Raycaster(), ptr = new THREE.Vector2(9, 9), light = new THREE.Vector2(0.3, 0.5);
+  const lo = new THREE.Vector3(), ld = new THREE.Vector3(), iq = new THREE.Quaternion();
+  function pick(e) {
+    const r = canvas.getBoundingClientRect();
+    ptr.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+    ray.setFromCamera(ptr, camera);
+    let best = -1, bt = Infinity;
+    for (let i = 0; i < N; i++) {
+      if (S[i] < 0.05 || (state.held >= 0 && i !== state.held && SH[i] < 0.3)) continue;
+      iq.copy(Q[i]).invert();
+      lo.copy(ray.ray.origin).sub(P[i]).applyQuaternion(iq).divideScalar(S[i]);
+      ld.copy(ray.ray.direction).applyQuaternion(iq).divideScalar(S[i]);
+      if (Math.abs(ld.z) < 1e-6) continue;
+      const t = -lo.z / ld.z;
+      if (t <= 0 || t >= bt) continue;
+      const x = lo.x + t * ld.x, y = lo.y + t * ld.y;
+      if (Math.abs(x) <= CW / 2 && Math.abs(y) <= CH / 2) { best = i; bt = t; }
+    }
+    return best;
+  }
+  let drag = null;
+  const perOf = () => (state.mode === "wheel" ? -0.016 : state.mode === "sky" ? -0.02 * (N / 300) ** 0.5 : -0.011);
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.button) return;
+    canvas.setPointerCapture(e.pointerId);
+    drag = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t: performance.now(), moved: false, vx: 0, vy: 0 };
+    canvas.classList.add("dk-drag");
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    const r = canvas.getBoundingClientRect();
+    light.set((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+    if (!drag) {
+      if (e.pointerType === "mouse") { const i = state.held < 0 ? pick(e) : -1; state.hover = i; canvas.style.cursor = i >= 0 ? "pointer" : ""; }
+      return;
+    }
+    const now = performance.now(), dt = Math.max(1, now - drag.t), dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    drag.vx = mix(drag.vx, dx / dt, 0.4); drag.vy = mix(drag.vy, dy / dt, 0.4);
+    drag.x = e.clientX; drag.y = e.clientY; drag.t = now;
+    if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) > 6) drag.moved = true;
+    if (!drag.moved) return;
+    if (state.held >= 0) {
+      // turn the card in the hand, as a ball under the finger
+      const k = 0.0105;
+      hand.q.premultiply(tmpQ.setFromEuler(tmpE.set(dy * k, dx * k, 0)));
+      hand.w.set(drag.vx, drag.vy);
+    } else {
+      const along = state.mode === "wheel" ? -dy : dx;
+      state.ft = clamp(state.ft + along * perOf() * (state.mode === "book" ? 0.55 : 1), 0, N - 1);
+    }
+  });
+  function up(e) {
+    if (!drag) return;
+    canvas.classList.remove("dk-drag");
+    const d = drag;
+    drag = null;
+    if (!d.moved) {
+      const i = pick(e);
+      if (state.held >= 0) { if (i === state.held) hand.ft = hand.ft ? 0 : 1; else drop(); }
+      else if (i >= 0) {
+        // a click on a card in the line first brings it up; on the one up, takes it
+        const near = Math.abs(i - state.f) < 0.5 || state.mode === "sky";
+        if (near || (state.mode === "book" && Math.abs(i - (state.f - 1)) < 0.5)) take(i);
+        else state.ft = i;
+      }
+      return;
+    }
+    if (state.held >= 0) { hand.w.set(d.vx, d.vy); return; }
+    // a flick carries on
+    const along = state.mode === "wheel" ? -d.vy : d.vx;
+    state.ft = clamp(state.ft + along * perOf() * 260 * (state.mode === "book" ? 0.4 : 1), 0, N - 1);
+    settle();
+  }
+  canvas.addEventListener("pointerup", up);
+  canvas.addEventListener("pointercancel", up);
+  canvas.addEventListener("pointerleave", () => { state.hover = -1; });
+  let wheelEnd = 0;
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    if (state.held >= 0) { hand.q.premultiply(tmpQ.setFromEuler(tmpE.set(0, (e.deltaX + e.deltaY) * 0.004, 0))); return; }
+    const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    state.ft = clamp(state.ft + d * (state.mode === "book" ? 0.006 : state.mode === "sky" ? 0.03 : 0.01), 0, N - 1);
+    clearTimeout(wheelEnd);
+    wheelEnd = setTimeout(settle, 140);
+  }, { passive: false });
+  function settle() { if (state.mode !== "sky") state.ft = Math.round(state.ft); }
+  addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.target.closest && e.target.closest("input, button, a")) { if (e.key !== "Escape") return; }
+    if (e.key === "Escape" && state.held >= 0) return drop();
+    if (state.held >= 0) {
+      if (e.key === " " || e.key === "f") { e.preventDefault(); hand.ft = hand.ft ? 0 : 1; }
+      return;
+    }
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); state.ft = clamp(Math.round(state.ft) + 1, 0, N - 1); }
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); state.ft = clamp(Math.round(state.ft) - 1, 0, N - 1); }
+    else if (e.key === "Enter") take(clamp(Math.round(state.f), 0, N - 1));
+    else if (e.key >= "1" && e.key <= "4") setMode(["book", "wheel", "spread", "sky"][e.key - 1]);
+  });
+
+  function take(i) {
+    state.held = lifted = i;
+    hand.q.identity(); hand.flip = 0; hand.ft = 0; hand.w.set(0, 0);
+    // a small turn as it comes up, so it arrives alive
+    if (!still) hand.w.set(0.9, 0.12);
+    due[i] = state.t; pin[i] = 0; tok[i] = 0;
+    ui.held(cards[i]);
+  }
+  function drop() {
+    const i = state.held;
+    state.held = -1;
+    if (i >= 0) { due[i] = state.t; pin[i] = 0; tok[i] = 0; }
+    ui.held(null);
+  }
+  function find(i) { if (state.held >= 0) drop(); state.ft = i; }
+
+  // ---- the atlas, a row at a time: the row nearest the reader first ----
+  function nextRow() {
+    const r0 = Math.floor((2 * clamp(Math.round(state.f), 0, N - 1)) / cols);
+    for (let k = 0; k < rows; k++) {
+      for (const r of k ? [r0 + k, r0 - k] : [r0]) if (r >= 0 && r < rows && !done[r]) return r;
+    }
+    return -1;
+  }
+  const arts = new Map();
+  function fillSome(budget) {
+    const end = performance.now() + budget;
+    while (performance.now() < end) {
+      if (fill.row < 0) {
+        fill.row = nextRow();
+        if (fill.row < 0) return;
+        fill.k = 0;
+        sx.setTransform(1, 0, 0, 1, 0, 0);
+        sx.clearRect(0, 0, AT, cellH);
+      }
+      const cell = fill.row * cols + fill.k, i = cell >> 1;
+      if (i < N) {
+        let a = arts.get(i);
+        if (!a) { a = artOf(cards[i], null); arts.set(i, a); }
+        sx.setTransform(cellW / a.W, 0, 0, cellH / a.H, fill.k * cellW, 0);
+        if (cell & 1) { a.back(sx, true); arts.delete(i); } else a.front(sx, true);
+      }
+      if (++fill.k >= cols || cell + 1 >= 2 * N) {
+        stageTex.image = stage;
+        renderer.copyTextureToTexture(stageTex, atlas, null, at0.set(0, fill.row * cellH));
+        done[fill.row] = 1;
+        fill.row = -1;
+      }
+    }
+  }
+
+  // ---- frame ----
+  function resize() {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (!w || !h) return;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    state.aspect = w / h;
+    const n = w < 620;
+    if (n !== state.narrow) { state.narrow = n; setMode(state.mode, true); } else aim();
+    camera.updateProjectionMatrix();
+  }
+  new ResizeObserver(resize).observe(canvas);
+
+  let last = performance.now(), shown = -2, frames = 0;
+  const scoreOf = new Float32Array(N), want = [], best = [];
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    state.t += dt;
+    frames++;
+
+    // the deck's place: a critically damped follow of where it was sent
+    const k = still ? 400 : 70;
+    state.fv += ((state.ft - state.f) * k - state.fv * 2 * Math.sqrt(k)) * dt;
+    state.f += state.fv * dt;
+    if (Math.abs(state.ft - state.f) < 1e-4 && Math.abs(state.fv) < 1e-3) { state.f = state.ft; state.fv = 0; }
+
+    const ck = 1 - Math.exp(-dt * (still ? 30 : 3.2));
+    cam.p.lerp(cam.pt, ck); cam.at.lerp(cam.att, ck); cam.fov = mix(cam.fov, cam.fovt, ck);
+    scene.fog.near = mix(scene.fog.near, cam.fogt[0], ck); scene.fog.far = mix(scene.fog.far, cam.fogt[1], ck);
+    // a slight drift with the pointer, so the room has depth
+    camera.position.copy(cam.p);
+    if (!still && state.held < 0) { camera.position.x += (light.x - 0.5) * 0.12; camera.position.y += (light.y - 0.5) * -0.06; }
+    camera.lookAt(cam.at);
+    if (Math.abs(camera.fov - cam.fov) > 0.01) { camera.fov = cam.fov; camera.updateProjectionMatrix(); }
+    key.position.copy(camera.position).add(tmpV.set((light.x - 0.5) * 3.2, (0.5 - light.y) * 2.2 + 0.6, -0.4).applyQuaternion(camera.quaternion));
+
+    // the held card turns on, slowing, and settles face on once stopped
+    if (state.held >= 0 && !drag) {
+      if (hand.w.lengthSq() > 1e-6) {
+        hand.q.premultiply(tmpQ.setFromEuler(tmpE.set(hand.w.y * dt * 1.8, hand.w.x * dt * 1.8, 0)));
+        hand.w.multiplyScalar(Math.exp(-dt * 3));
+        if (hand.w.lengthSq() < 0.004) hand.w.set(0, 0);
+      } else hand.q.slerp(tmpQ.identity(), 1 - Math.exp(-dt * 3.5));
+    }
+    hand.flip = mix(hand.flip, hand.ft, 1 - Math.exp(-dt * (still ? 40 : 9)));
+
+    const lay = L[state.mode];
+    // how far the furthest card, or the camera, still has to go
+    let mv = Math.max(Math.abs(state.ft - state.f), cam.p.distanceTo(cam.pt), cam.at.distanceTo(cam.att)), hm = 0;
+    const sk = still ? 900 : 140, sd = 2 * Math.sqrt(sk), hk = 1 - Math.exp(-dt * 14);
+    for (let i = 0; i < N; i++) {
+      H[i] = mix(H[i], i === state.hover && state.held < 0 ? 1 : 0, hk);
+      if (i === state.held) heldAt();
+      else {
+        lay.at(i);
+        if (state.held >= 0) out.sh *= 0.28;
+        if (H[i] > 1e-3) {
+          // under the pointer it slides out a little in its own plane, so it
+          // never cuts into the cards beside it: up off the drum, else toward you
+          if (state.mode === "wheel") tmpV.set(0, 1, 0).applyQuaternion(out.q);
+          else {
+            const n = tmpV2.set(0, 0, 1).applyQuaternion(out.q);
+            tmpV.copy(camera.position).sub(out.p);
+            tmpV.addScaledVector(n, -tmpV.dot(n));
+          }
+          if (tmpV.lengthSq() > 1e-8) out.p.addScaledVector(tmpV.normalize(), 0.035 * H[i]);
+          out.sh *= 1 + 0.12 * H[i];
+        }
+      }
+      if (still) {
+        // reduced motion: each card is where it goes, at once
+        P[i].copy(out.p); V[i].set(0, 0, 0); Q[i].copy(out.q); S[i] = out.s;
+      } else if (pin[i]) {
+        // in its place: the layout carries it, and no two places cross
+        P[i].copy(out.p); Q[i].copy(out.q);
+        S[i] = mix(S[i], out.s, 1 - Math.exp(-dt * 10));
+      } else if (ex[i] > 0) {
+        // out of its place first, straight, unturned
+        const st = Math.min(ex[i], dt * 3.4);
+        P[i].addScaledVector(EX[i], st); ex[i] -= st;
+        V[i].copy(EX[i]).multiplyScalar(3.4);
+      } else if (out.s < 0.01 && S[i] > 0.03 && i !== state.held) {
+        // going out of sight: it shrinks where it is first
+        S[i] = mix(S[i], 0, 1 - Math.exp(-dt * 14));
+        V[i].set(0, 0, 0);
+      } else if (state.t >= due[i] || i === state.held) {
+        // on its way: it makes for a point out from its place along the way
+        // in, and once lined up and turned to it, slides in
+        if (tok[i] && i !== state.held) {
+          P[i].add(tmpV.copy(out.p).sub(TP[i]));
+          Q[i].premultiply(tmpQ.copy(TQ[i]).invert().premultiply(out.q));
+        }
+        let A = 0;
+        if (i !== state.held) {
+          wayOf(state.mode, out.q, tmpV2);
+          tmpV.copy(P[i]).sub(out.p);
+          const lat = tmpV.addScaledVector(tmpV2, -tmpV.dot(tmpV2)).length();
+          // on a drum the cards beside its place are a few mm off at the
+          // hub: it goes in only once lined up to that, or it could come in
+          // on the wrong side of one
+          const wh = state.mode === "wheel";
+          A = wayLen(state.mode, out.s) * clamp(Math.max(wh ? (lat - 0.002) / 0.006 : lat / 0.06, Q[i].angleTo(out.q) / (wh ? 0.03 : 0.12)), 0, 1);
+        }
+        tmpV.copy(out.p).addScaledVector(tmpV2, A).sub(P[i]);
+        // damped by exp, not (1 - sd·dt): that is 0 from 42ms a frame on,
+        // and a slow device's cards would stop dead on their way
+        V[i].addScaledVector(tmpV, sk * dt).multiplyScalar(Math.exp(-sd * dt));
+        P[i].addScaledVector(V[i], dt);
+        Q[i].slerp(out.q, 1 - Math.exp(-dt * 11));
+        // held up on its way (one in its place lies over where it goes, or
+        // two wait on each other): it goes out of sight where it is, and
+        // comes back at its place. Smaller about its middle, it is inside
+        // what it was, and no two places cross, so neither way cuts a card
+        if (gone[i]) { S[i] = mix(S[i], 0, 1 - Math.exp(-dt * 14)); if (S[i] < 0.02) { gone[i] = 0; stall[i] = 0; } }
+        // one out of sight comes into sight only at its place
+        else if (S[i] > 0.03 || P[i].distanceToSquared(out.p) < 1e-4) S[i] = mix(S[i], out.s, 1 - Math.exp(-dt * 10));
+        // there: from now on it moves with its layout
+        if (i !== state.held && P[i].distanceToSquared(out.p) < 4e-6 && V[i].lengthSq() < 1e-4 && Q[i].angleTo(out.q) < 0.01) {
+          pin[i] = 1; gone[i] = 0; stall[i] = 0; P[i].copy(out.p); Q[i].copy(out.q); V[i].set(0, 0, 0);
+        }
+      }
+      TP[i].copy(out.p); TQ[i].copy(out.q); tok[i] = i === state.held ? 0 : 1;
+      SH[i] = mix(SH[i], out.sh, 1 - Math.exp(-dt * 8));
+      if (S[i] > 0.05 || out.s > 0.05) mv = Math.max(mv, state.t < due[i] ? 1 : P[i].distanceTo(out.p) / Math.max(out.s, 0.1));
+      // the card in the hand's own way still to go, its turn too
+      if (i === state.held) hm = Math.max(P[i].distanceTo(out.p), Q[i].angleTo(out.q));
+      // the card put back lies in its place: back into the deck's own pass
+      if (i === lifted && i !== state.held && P[i].distanceTo(out.p) < 0.002 && Q[i].angleTo(out.q) < 0.01 && Math.abs(S[i] - out.s) < 0.005) lifted = -1;
+    }
+    if (!still) collide();
+    // how long each one on its way has come no nearer its place, pushes
+    // and all (a push back and forth between two others is no nearer)
+    for (let i = 0; i < N; i++) {
+      if (still || pin[i] || gone[i] || i === state.held || ex[i] > 0 || state.t < due[i] || S[i] <= 0.03) { stall[i] = 0; GD[i] = Infinity; continue; }
+      const d = P[i].distanceTo(TP[i]);
+      if (d < GD[i] - 0.002) { GD[i] = d; stall[i] = 0; } else stall[i] += dt;
+      if (stall[i] > 0.8) gone[i] = 1;
+    }
+    for (let i = 0; i < N; i++) {
+      tmpM.compose(P[i], Q[i], tmpV.setScalar(S[i]));
+      if (i === lifted) {
+        one.setMatrixAt(0, tmpM);
+        geo1.attributes.aCell.setXYZW(0, aCell.getX(i), aCell.getY(i), aCell.getZ(i), aCell.getW(i));
+        geo1.attributes.aShade.setX(0, SH[i]);
+        geo1.attributes.aTier.setX(0, aTier.getX(i));
+        for (const a of [one.instanceMatrix, geo1.attributes.aCell, geo1.attributes.aShade, geo1.attributes.aTier]) a.needsUpdate = true;
+        tmpM.makeScale(0, 0, 0);
+      }
+      // state.solo draws the card in the hand alone (deck.browser.mjs holds
+      // it against the whole scene)
+      if (state.solo && i !== state.held) tmpM.makeScale(0, 0, 0);
+      mesh.setMatrixAt(i, tmpM);
+      aShade.setX(i, SH[i]);
+      // how large on the screen: nearer and bigger first
+      scoreOf[i] = S[i] / Math.max(0.05, P[i].distanceTo(camera.position));
+    }
+
+    // the few largest are shown from their full-size drawings
+    want.length = 0; best.length = 0;
+    if (lifted >= 0) want.push(lifted);
+    for (let i = 0; i < N; i++) {
+      if (i === lifted || S[i] < 0.2 || SH[i] < 0.5) continue;
+      if (best.length < POOL || scoreOf[i] > scoreOf[best[best.length - 1]]) {
+        best.push(i); best.sort((a, b) => scoreOf[b] - scoreOf[a]); if (best.length > POOL) best.pop();
+      }
+    }
+    for (const i of best) if (want.length < POOL) want.push(i);
+    for (const m of pool) if (!want.includes(m.userData.i)) { m.visible = false; m.userData.i = -1; }
+    // one full-size drawing a frame at most, the held card's sharper
+    const dpr = renderer.getPixelRatio();
+    let drew = false;
+    one.visible = lifted >= 0;
+    for (const i of want) {
+      const need = i === state.held ? Math.min(1600, Math.max(640, Math.round(canvas.clientWidth * dpr * 0.6 / 128) * 128)) : 512;
+      const b = big.get(i);
+      if (!b || b.w < need) {
+        const f = faceOf(i);
+        if (!drew && (!f || typeof f.then !== "function")) { drawBig(i, need); drew = true; }
+      }
+      const got = big.get(i);
+      if (!got) continue;
+      let m = pool.find((p) => p.userData.i === i) || pool.find((p) => p.userData.i < 0);
+      if (!m) continue;
+      if (m.material[0].map !== got.tex[0]) { m.material[0].map = got.tex[0]; m.material[1].map = got.tex[1]; }
+      m.userData.i = i;
+      m.matrix.compose(P[i], Q[i], tmpV.setScalar(S[i]));
+      m.matrixWorldNeedsUpdate = true;
+      if (got.mask.length) {
+        inv.copy(m.matrix).invert();
+        for (const s of [0, 1]) {
+          const u = m.material[s].userData.foil, a = got.a;
+          u.uFoil.value = got.mask[s];
+          u.uOn.value = 1;
+          u.uMetal.value = a.K.metal;
+          sideUnits(u.uEye.value, camera.position, s, a);
+          sideUnits(u.uLit.value, key.position, s, a);
+          u.uCa.value.fromArray(a.SEAL);
+          u.uCb.value.fromArray(a.ROS[s]);
+          u.uSize.value.set(a.W, a.H);
+        }
+      }
+      m.material[2].color.setHex(RIM[got.a.tier]);
+      const sh = Math.min(1, SH[i]);
+      m.material[0].color.setScalar(sh); m.material[1].color.setScalar(sh);
+      m.visible = !state.solo || i === state.held;
+      m.layers.set(i === lifted ? FRONT : 0);
+      if (i === lifted) one.visible = false;
+      mesh.setMatrixAt(i, tmpM.makeScale(0, 0, 0));
+    }
+
+    state.motion = mv; state.hand = hm;
+    mesh.instanceMatrix.needsUpdate = true;
+    aShade.needsUpdate = true;
+    camera.layers.set(0);
+    renderer.render(scene, camera);
+    if (lifted >= 0) {
+      camera.layers.set(FRONT);
+      renderer.autoClear = false;
+      renderer.clearDepth();
+      renderer.render(scene, camera);
+      renderer.autoClear = true;
+    }
+    // what is left of the frame goes to the atlas
+    fillSome(drew ? 2 : frames < 3 ? 12 : 6);
+
+    const now_ = state.held >= 0 ? state.held : clamp(Math.round(state.f), 0, N - 1);
+    if (now_ !== shown) { shown = now_; ui.at(cards[now_]); }
+    requestAnimationFrame(frame);
+  }
+  setMode("book", true);
+  resize();
+  // the camera starts where the first layout has it
+  cam.p.copy(cam.pt); cam.at.copy(cam.att); cam.fov = cam.fovt;
+  [scene.fog.near, scene.fog.far] = cam.fogt;
+  // the deck starts as one brick under the camera and deals out
+  for (let i = 0; i < N; i++) { P[i].set(jit[i][0] * 0.02, -1.4 - Math.min(i, 200) * 0.002, 0.6); due[i] = still ? 0 : 0.25 + Math.min(i, 40) * 0.012; }
+  requestAnimationFrame((t) => { last = t; frame(t); });
+  const filled = () => done.every(Boolean);
+  return { setMode, find, take, drop, flip: () => { hand.ft = hand.ft ? 0 : 1; }, cards, state, filled, big, pool, P, Q, S, CW, CH, lifted: () => lifted };
+}
+
+function wire(deck) {
+  window.__deck = deck;
+  modes.addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; deck.setMode(b.dataset.m); if (e.detail) b.blur(); });
+  addEventListener("resize", placePill);
+  placePill();
+  if (document.fonts) document.fonts.ready.then(placePill);
+  acts.addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; if (b.dataset.a === "turn") deck.flip(); else deck.drop(); });
+  const input = $(".dk-find input");
+  const lookup = (q) => {
+    q = q.trim().toLowerCase();
+    if (!q) return -1;
+    const num = q.replace(/^no\.?\s*/, "");
+    let i = /^\d+$/.test(num) ? deck.cards.findIndex((c) => c.no === Number(num)) : -1;
+    if (i < 0) i = deck.cards.findIndex((c) => c.name.toLowerCase().startsWith(q) || c.id.toLowerCase().startsWith(q) || (c.github || c.x || "").toLowerCase().startsWith(q));
+    if (i < 0) i = deck.cards.findIndex((c) => c.name.toLowerCase().includes(q));
+    return i;
+  };
+  input.addEventListener("input", () => { const i = lookup(input.value); if (i >= 0) deck.find(i); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { const i = lookup(input.value); if (i >= 0) { deck.find(i); deck.take(i); } input.blur(); }
+    if (e.key === "Escape") input.blur();
+  });
+  // /cards#<id> opens at that person's card
+  const go = () => {
+    const id = decodeURIComponent(location.hash.slice(1)).toLowerCase();
+    if (!id) return;
+    const i = deck.cards.findIndex((c) => c.id.toLowerCase() === id);
+    if (i >= 0) { deck.state.ft = i; deck.state.f = i; }
+  };
+  go();
+  addEventListener("hashchange", go);
+}
+
+main().catch((e) => { off(); console.error(e); });

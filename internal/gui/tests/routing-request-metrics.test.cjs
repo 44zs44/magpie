@@ -1,4 +1,4 @@
-// Request rows use the recorded prompt tiers and the reply's decode window,
+// Request rows use the recorded prompt tiers and the reply's whole duration,
 // in live and historical lists, grouped or flat. No user state is accessed.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
@@ -21,15 +21,15 @@ function req(id, usage, extra = {}) {
 const fixtures = [
   // The prompt is 5000 tokens: cache writes belong in its denominator.
   req(12, [tier(1000, 3000, 1000)]),
-  req(11, [tier(1000)], { out: 2000, ms: 17000, cost: 0 }), // known zero hits and cost; 200 tok/s
+  req(11, [tier(1000)], { out: 2000, ms: 17000, cost: 0 }), // known zero hits and cost; 118 tok/s
   req(10, [tier(0, 5000)]),                      // every input token cached
   req(9, undefined),                            // older history has no tiers
   req(8, [tier(0, 0, 0)]),                       // output only: no prompt ratio
   req(7, [tier(1000, 3000, 1000)], { ttft: 0 }), // unstreamed: no speed
   req(6, [tier(1000, 3000, 1000)], { out: 8264, ms: 24360, ttft: 24359 }),
   req(5, [tier(1000, 3000, 1000)], { out: 8264, ms: 1500, ttft: 1000 }),
-  // One refused try cost tokens too. The final reply is 400 tokens over
-  // four seconds, after a ten-second retry delay, not 1000 over 21 seconds.
+  // One refused try cost tokens too. Speed counts the final reply's 400
+  // tokens over the whole 21 seconds, including the ten-second retry delay.
   req(4, [tier(1000, 0, 1000, 600), tier(1000, 6000, 1000)], {
     ms: 21000, ttft: 17000,
     tries: [{ id: seat.id, model: seat.model, start: now.toISOString(), done: true, status: 200, fail: "refused", ms: 10000 },
@@ -204,7 +204,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       feed.seq = 13;
       feed.next([req(12, [tier(1920, 2080, 1200, 200)], { seq: 13, out: 200 })]);
       await page.waitForFunction(() => document.querySelector(".rt-req .cache-hit")?.textContent.endsWith("40.00%"));
-      assert.match(await rows.nth(0).locator(".speed .v").textContent(), /^50 /);
+      assert.match(await rows.nth(0).locator(".speed .v").textContent(), /^18 /, "updated reply is 200 tokens over the whole 11 seconds");
       const updated = await rows.nth(0).locator(".tokens").getAttribute("title");
       assert.match(updated, /1,920/);
       assert.match(updated, /2,080/);

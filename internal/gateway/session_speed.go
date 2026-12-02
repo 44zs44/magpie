@@ -2,9 +2,12 @@ package gateway
 
 import (
 	"math"
+	"net/http"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // curveMeter keeps each session's output speed, a second at a time, for
@@ -20,6 +23,14 @@ import (
 // last request ended, and a pause longer than curveRound with nothing in
 // flight starts a new round, whose average, peak and output are counted
 // again from 0.
+//
+// The round's average is its finished replies' pace, as the Usage page
+// counts each (usage.Row.Decode, through appendUsage): their counted
+// answer tokens over each request's whole time. The seconds content
+// reached the agent alone left that out, so a model that reasoned out of
+// sight, or wrote in bursts, read several times its pace (HaoSang15036 on
+// X: 200+ tok/s here, 80-something in dsh). Until a reply of the round
+// has finished, it is the bytes estimate over the seconds it wrote in.
 //
 // add runs on every write of a stream, a few array writes under a lock
 // nothing blocks under.
@@ -50,6 +61,11 @@ type curveTrack struct {
 	// the round: its content bytes, the seconds it wrote in, its best
 	// smoothed second, and when it began (unix s)
 	roundBytes, roundSecs, roundPeak, roundAt int64
+	// roundTok and roundMs: the round's finished replies' counted tokens
+	// and whole request durations (decoded). Once a reply has finished,
+	// an untimed reply must not fall back to the live bytes estimate.
+	roundTok, roundMs int64
+	roundDone         bool
 }
 
 type curveMeter struct {
@@ -105,6 +121,8 @@ func (t *curveTrack) advance(now int64) {
 	}
 	if t.open == 0 && now-t.heard > int64(curveRound/time.Second) {
 		t.roundBytes, t.roundSecs, t.roundPeak, t.roundAt = 0, 0, 0, now
+		t.roundTok, t.roundMs = 0, 0
+		t.roundDone = false
 	}
 	// the last second held is whole now, and so are the few after it
 	// whose smoothed speed still reaches back to it: each may be a peak
@@ -199,6 +217,23 @@ func (m *curveMeter) add(agent, session, provider, model string, n int64) {
 	}
 }
 
+// decoded adds a finished reply's pace to its session's round: tokens
+// written in w ms, as usage.Row.Decode counts them. A reply without usable
+// timing still ends the provisional bytes estimate for the round.
+func (m *curveMeter) decoded(agent, session string, tokens int, w int64) {
+	if m == nil || session == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := m.track(curveKey{agent, session}, m.clock())
+	t.roundDone = true
+	if tokens > 0 && w > 0 {
+		t.roundTok += int64(tokens)
+		t.roundMs += w
+	}
+}
+
 // Speed is a session's output speed for the Sessions page. Tokens a
 // second are estimates (liveRates); Rated is false while the session's
 // model has no rate yet, and then every number is 0 and Curve holds
@@ -212,8 +247,9 @@ type Speed struct {
 	// Now: tokens a second over the last few whole seconds, 0 when
 	// nothing is in flight
 	Now float64 `json:"now"`
-	// Avg, Peak and Output are the round's: tokens a second over the
-	// seconds it wrote in, its best few seconds, and its output tokens
+	// Avg, Peak and Output are the round's: its finished replies' tokens
+	// a second (decoded), or before one finished tokens a second over
+	// the seconds it wrote in; its best few seconds; its output tokens
 	Avg    float64 `json:"avg"`
 	Peak   float64 `json:"peak"`
 	Output int64   `json:"output"`
@@ -291,10 +327,29 @@ func (t *curveTrack) speed(k curveKey, now int64) Speed {
 	} else {
 		sp.Idle = now - t.heard
 	}
-	if t.roundSecs > 0 {
+	switch {
+	case t.roundDone:
+		if t.roundMs > 0 {
+			sp.Avg = math.Round(float64(t.roundTok)*10000/float64(t.roundMs)) / 10
+		}
+	case t.roundSecs > 0:
 		sp.Avg = tok(float64(t.roundBytes) / float64(t.roundSecs))
 	}
 	sp.Peak = tok(float64(max(t.roundPeak, t.smoothed(now-1))))
 	sp.Output = int64(math.Round(float64(t.roundBytes) * rate))
 	return sp
+}
+
+// sessionPace adds a reply that answered to its session's round: what
+// the Usage page counts as its pace, under the key its curve has.
+func sessionPace(r *http.Request, rec usage.Record) {
+	f := inflightOf(r.Context())
+	if f == nil || f.session == "" || rec.IsProbe() || rec.Status >= 400 {
+		return
+	}
+	tokens, w := (usage.Row{Record: rec}).Decode()
+	f.mu.Lock()
+	m := f.curves
+	f.mu.Unlock()
+	m.decoded(f.agent, f.session, tokens, w)
 }

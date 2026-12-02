@@ -2,13 +2,11 @@ package agent
 
 import (
 	"cmp"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log"
-	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,7 +22,6 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/codexcat"
-	"github.com/yetone/magpie/internal/codexrelay"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/gateway"
@@ -89,7 +86,18 @@ func codexStandIn(path string) string {
 	return m
 }
 
-func codex(home string) *Agent { return codexIn(here(home)) }
+// codex is Codex on this machine. Cindy's bundled copy leaves files in
+// ~/.codex (its runs' tmp/arg0, the skills it links), so with only that
+// copy here the folder is Cindy's, no Codex to list (otherCopy, T_t__biu
+// on X); its row in the Library stays, as Cindy's copy reads ~/.codex's
+// AGENTS.md and skills (shared, sharedApp).
+func codex(home string) *Agent {
+	a := codexIn(here(home))
+	a.otherCopy = func() bool { return codexOnlyCindys(a, home) }
+	a.shared = a.Name
+	a.sharedApp = cindyCodexHere
+	return a
+}
 
 // The two notices magpie's multi-agent V1 setting (#141) can carry: Codex's
 // own features.multi_agent_v2 is on in the config magpie routes and takes the
@@ -227,9 +235,10 @@ var codexRunning = func() bool { return Running(`(^|/)codex( |$)`) }
 
 // codexEfforts are the effort control's choices for a model among ms:
 // Default first, with the level Codex takes for it when none is set, as
-// the catalog entry it reads says it, then the model's levels.
+// the catalog entry it reads says it, then the levels that entry lists,
+// Ultra included where magpie adds it (codexcat.Levels).
 func codexEfforts(ms []catalog.Model, model string) []Option {
-	e := catalog.Efforts(ms, model)
+	e := codexcat.LevelsOf(ms, model)
 	if len(e) == 0 {
 		return static("low", "medium", "high", "xhigh")
 	}
@@ -264,14 +273,17 @@ func codexIn(at place) *Agent {
 	// where 127.0.0.1 is the distro's own, so the user points it at
 	// Windows as WSL sees it, or a forward of theirs (#816); magpie keeps
 	// that address, checks against it and writes it again
+	// onHere: this machine's Codex, before base names its kept gateway
+	onHere := at.spell == nil && at.base == nil
 	if at.spell == nil && at.base == nil {
 		at.base = func() string { return codexKeptGateway(path) }
 	}
 	// the catalog as the config names it: relative to config.toml on
 	// Windows, where a C:\ path is no file to the same Codex reading it
-	// from WSL (#816); Codex reads a relative one from its home
+	// from WSL (#816); Codex reads a relative one from its home. So do
+	// files made for another computer (gen.go), whose home isn't known
 	catalogRef := at.native(catalogPath)
-	if at.spell == nil && runtime.GOOS == "windows" {
+	if (at.spell == nil && runtime.GOOS == "windows") || at.gen {
 		catalogRef = filepath.Base(catalogPath)
 	}
 	// ownCatalog: the config names magpie's catalog, by any spelling
@@ -300,7 +312,7 @@ func codexIn(at place) *Agent {
 	// Codex takes on a switch to it. The models Codex used are among the
 	// first 100, which is all the Codex app reads (codexcat.Fit).
 	list := func() []byte {
-		return codexcat.CatalogUsed(magpieModels("codex"), get("model_reasoning_effort"), usage.CodexUsed())
+		return codexcat.CatalogUsed(magpieModels(at.list("codex")), get("model_reasoning_effort"), usage.CodexUsed())
 	}
 	ownList := func() error {
 		file := catalogPath
@@ -310,6 +322,11 @@ func codexIn(at place) *Agent {
 			if err != nil {
 				return err
 			}
+		}
+		if at.gen {
+			// Exported files are fresh output, not a local catalog to track.
+			// In particular, do not leave a baseline in this machine's settings.
+			return edit.WriteAtomic(file, list())
 		}
 		return writeCodexCatalog(file, func() ([]byte, error) { return list(), nil }, true, get("model_reasoning_effort"))
 	}
@@ -490,14 +507,24 @@ func codexIn(at place) *Agent {
 		}
 		return nil
 	}
-	// deskWanted: magpie is connected beside the ChatGPT sign-in (joined,
-	// or on one of magpie's models), not as Codex's provider, on this
-	// machine's Codex, and the Codex app reads this config. The CLI alone
-	// keeps asking the gateway for the list, which follows every change at
-	// once; a Codex here for account failover alone has no models of
-	// magpie's to show.
+	// deskWanted: this machine's Codex reaches magpie by the base URL
+	// beside its ChatGPT sign-in, not with magpie its provider, and the
+	// Codex app reads this config. That is every Codex the gateway hands
+	// magpie's models with its own (codexModels), joined, beside, or with
+	// no mark of either: a base URL the user wrote, or one whose mark the
+	// stash lost (wbssg0401 on X: the CLI and the threads from before had
+	// magpie's models, and the app's new conversation GPT alone, as the
+	// app shows its own presets for the built-in provider with no
+	// model_catalog_json). The CLI alone keeps asking the gateway for the
+	// list, which follows every change at once; a Codex here for account
+	// failover alone is handed its own models only (failingOver,
+	// CodexOwnOnly).
 	deskWanted := func() bool {
-		if at.spell != nil || asProvider() || !viaBase() || !(joined() || beside()) || !chatGPT() {
+		if at.spell != nil || asProvider() || !viaBase() || !chatGPT() {
+			return false
+		}
+		// failingOver's base URL, which failover takes out at the sync
+		if !wired() && stashShared()[at.key("codex.failover")] == "1" {
 			return false
 		}
 		for _, r := range codexReaders(at) {
@@ -558,6 +585,10 @@ func codexIn(at place) *Agent {
 			}
 			ref = c
 		}
+		before, err := edit.Read(file)
+		if err != nil {
+			return err
+		}
 		if err := writeCodexCatalog(file, func() ([]byte, error) {
 			// Ask again at the write, keeping the previous file if it is unknown.
 			if next, known := CodexDesktopList(); known {
@@ -567,14 +598,18 @@ func codexIn(at place) *Agent {
 		}, false, get("model_reasoning_effort")); err != nil {
 			return err
 		}
+		after, err := edit.Read(file)
+		if err != nil {
+			return err
+		}
 		if get("model_catalog_json") == "" {
 			if err := edit.SetTOMLTop(path, edit.KV{Path: "model_catalog_json", Value: ref}); err != nil {
 				return err
 			}
 		}
-		// Existing local catalogs also need the app's usual reload notice
-		// when first synchronized. Rewriting the same list keeps its time.
-		if stashShared()[at.key("codex.desk_at")] == "" {
+		// Only the list actually written can require an app restart; generated
+		// defaults discarded by local catalog preservation do not relist it.
+		if stashShared()[at.key("codex.desk_at")] == "" || deskSlugs(before) != deskSlugs(after) {
 			stash(map[string]string{at.key("codex.desk_at"): strconv.FormatInt(time.Now().UnixNano(), 10)})
 		}
 		return nil
@@ -623,7 +658,9 @@ func codexIn(at place) *Agent {
 		}
 		ms := models()
 		model, effort := get("model"), get("model_reasoning_effort")
-		if e := catalog.Efforts(ms, model); len(e) > 0 && effort != "" && !contains(e, effort) {
+		// the levels the catalog Codex reads lists: Ultra picked on another
+		// vendor's model stays Ultra (codexcat.Levels)
+		if e := codexcat.LevelsOf(ms, model); len(e) > 0 && effort != "" && !contains(e, effort) {
 			to := codexcat.ModelDefault(e, effort)
 			if err := edit.SetTOMLTop(path, edit.KV{Path: "model_reasoning_effort", Value: to}); err != nil {
 				return err
@@ -689,6 +726,13 @@ func codexIn(at place) *Agent {
 	// requires_openai_auth = false is never magpie's (it writes true or
 	// nothing): the user wrote it, to have the Codex app on magpie with no
 	// ChatGPT account of its own (蛋仔 on Discord), and it stays.
+	// gatewayLogin: the Codex app, too, signs in through magpie's gateway,
+	// never the ChatGPT account Codex's auth.json holds. A ChatGPT account
+	// added in magpie writes that file for a Codex signed in to nothing
+	// (addLogin), and requires_openai_auth then gave the app that account,
+	// where it had been on magpie's gateway (stonesfill on X): the accounts
+	// were meant only to serve magpie's models, from the pool
+	gatewayLogin := func() bool { return stashShared()[at.key("codex.login")] == codexGatewayLogin }
 	ownNoAuth := func() bool {
 		t, _ := edit.GetTOMLTable(path, "model_providers."+magpieID)
 		return t["requires_openai_auth"] == "false"
@@ -696,6 +740,10 @@ func codexIn(at place) *Agent {
 	openaiAuth := func() (want, known bool) {
 		if ownNoAuth() {
 			return false, false
+		}
+		// magpie gateway: no account for the app, whatever auth.json holds
+		if gatewayLogin() {
+			return false, true
 		}
 		signedIn, known := codexChatGPTKnown(dir)
 		if !known {
@@ -1431,20 +1479,36 @@ func codexIn(at place) *Agent {
 		return nil
 	}
 	// api: the user wants magpie as Codex's provider even while Codex is
-	// signed in to ChatGPT
-	api := func() bool { return stashShared()[at.key("codex.login")] == "api" }
-	// out reports whether the Codex app holds the ChatGPT account Codex is
-	// signed in to (codexUsedUp), for magpie to become Codex's provider
-	// while it does (#540): never with the sign-in kept on ChatGPT
-	// (chatgpt), where the user would rather the Codex app wait for the
-	// account than leave its ChatGPT state, and never for the account the
-	// user keeps Codex signed in to (codexSignInKept): the takeover has the
-	// app read no account and show "magpie" for the one they picked
-	// (davezfr on X: account 1 out of its allowance and its credits,
-	// picked in Codex's sign-in, showed "magpie"; account 2 showed itself)
-	out := func() bool {
-		return stashShared()[at.key("codex.login")] != "chatgpt" && codexUsedUp() && !codexSignInKept()
+	// signed in to ChatGPT: magpie API, or magpie gateway, which is that
+	// with the Codex app on no ChatGPT account of its own (gatewayLogin)
+	api := func() bool { return codexAPILogin(stashShared()[at.key("codex.login")]) }
+	// outOn reports whether the Codex app holds the ChatGPT account Codex
+	// is signed in to (codexUsedUp), for magpie to become Codex's provider
+	// on model m while it does (#540): never with the sign-in kept on
+	// ChatGPT (chatgpt), where the user would rather the Codex app wait for
+	// the account than leave its ChatGPT state. On the account the user
+	// keeps Codex signed in to (codexSignInKept) only for a model of
+	// magpie's: on one of Codex's own the takeover has the app read no
+	// account and show "magpie" for the one they picked (davezfr on X:
+	// account 1 out of its allowance and its credits, picked in Codex's
+	// sign-in, showed "magpie"; account 2 showed itself), but on magpie's
+	// the app greys Send for it till the account's reset, a Claude model
+	// with room included (Yuzhou__Zhang on X, a routing group of Claude
+	// accounts, after a5e3972a7). Keeping the sign-in on an account says
+	// which account, not that magpie's models wait for it; Always ChatGPT
+	// is the setting for that. One of Codex's own that the takeover put
+	// on magpie (codex.out_own, as magpie serves it or its stand-in) is
+	// still Codex's own here.
+	outOn := func(m string) bool {
+		if stashShared()[at.key("codex.login")] == "chatgpt" || !codexUsedUp() {
+			return false
+		}
+		own := stashShared()[at.key("codex.out_own")]
+		standsIn := own != "" && (codexOwnOf(m) == own || m == stashShared()[at.key("codex.out_stand")])
+		return isMagpie(m) && !standsIn || !codexSignInKept()
 	}
+	// out is outOn for the model Codex is set to
+	out := func() bool { return outOn(get("model")) }
 	// outStays: the takeover's end (the account has room again, at its
 	// reset, or is one the user keeps Codex on) waits while a Codex has a
 	// chat on magpie open, unless the Codex app's app-server is restarted
@@ -1472,22 +1536,35 @@ func codexIn(at place) *Agent {
 		return true
 	}
 	dropBase := func() error {
-		forget(at.key("codex.failover"))
 		if !viaBase() {
+			forget(at.key("codex.failover"))
 			return nil
 		}
-		return edit.DelTOMLTop(path, "openai_base_url")
+		base := get("openai_base_url")
+		if err := edit.DelTOMLTop(path, "openai_base_url"); err != nil {
+			return err
+		}
+		if err := rememberCodexRelay(at, base); err != nil {
+			return errors.Join(err, edit.SetTOMLTop(path, edit.KV{Path: "openai_base_url", Value: base}))
+		}
+		forget(at.key("codex.failover"))
+		return nil
 	}
 	dropMirrorFailover := func() error {
 		p := stashShared()[at.key("codex.mirror_failover")]
 		if p == "" {
 			return nil
 		}
-		forget(at.key("codex.mirror_failover"))
 		t, _ := edit.GetTOMLTable(path, "model_providers."+p)
 		if t["base_url"] == at.codexURL() {
-			return edit.DelTOMLKey(path, "model_providers."+p, "base_url")
+			if err := edit.DelTOMLKey(path, "model_providers."+p, "base_url"); err != nil {
+				return err
+			}
+			if err := rememberCodexRelay(at, t["base_url"]); err != nil {
+				return errors.Join(err, edit.SetTOMLKey(path, "model_providers."+p, "base_url", t["base_url"]))
+			}
 		}
+		forget(at.key("codex.mirror_failover"))
 		return nil
 	}
 	// the model spawned subagents start on, when not the parent's; one of
@@ -1824,6 +1901,24 @@ func codexIn(at place) *Agent {
 		forgetValues(taken)
 		return was, nil
 	}
+	restoreOutOwn := func(own string) error {
+		mark := "codex.joined"
+		if stashShared()[at.key("codex.joined")] != "1" {
+			mark = "codex.beside"
+		}
+		if err := leaveProvider(); err != nil {
+			return err
+		}
+		if err := edit.SetTOMLTop(path,
+			edit.KV{Path: "openai_base_url", Value: at.codexURL()},
+			edit.KV{Path: "model", Value: own},
+		); err != nil {
+			return err
+		}
+		forget(at.key("codex.out"), at.key("codex.out_own"), at.key("codex.out_stand"))
+		stash(map[string]string{at.key(mark): "1"})
+		return settle()
+	}
 	set := func(v string) error {
 		if v == "" {
 			// a stray table of an older magpie's goes with a Disconnect
@@ -1898,7 +1993,7 @@ func codexIn(at place) *Agent {
 			p := get("model_provider")
 			ours := asProvider() || p == "" || p == "openai" || isCCSwitchMirror(p)
 			chatgpt := !api() && chatGPT()
-			if chatgpt && !out() && ours {
+			if chatgpt && !outOn(v) && ours {
 				forget(at.key("codex.out"))
 				// for the threads started while magpie was the provider
 				if err := putProvider(); err != nil {
@@ -1971,25 +2066,18 @@ func codexIn(at place) *Agent {
 			return settle()
 		}
 		// joined, a model of Codex's own is picked beside magpie's, as in
-		// Codex's /model: it stays connected
-		if joined() && !api() && chatGPT() {
+		// Codex's /model: it stays connected; ending a takeover (Keep on
+		// ChatGPT) puts back the own model whether Codex was joined or beside
+		// its sign-in before the takeover
+		outOwn := asProvider() && stashShared()[at.key("codex.out")] == "1" && !out() && stashShared()[at.key("codex.out_own")] == v
+		if (joined() || outOwn) && !api() && chatGPT() {
 			// magpie made its provider for a used-up account (codex.out)
 			// and that no longer holds (kept on ChatGPT, or room again):
-			// back on the sign-in as Join leaves it. Only the model set
+			// back on the sign-in as it was before. Only the model set
 			// left magpie the provider of one of Codex's own for good
 			// (eddie.zhan on Discord, Always ChatGPT from the takeover)
 			if asProvider() && stashShared()[at.key("codex.out")] == "1" && !out() {
-				forget(at.key("codex.out"), at.key("codex.out_own"), at.key("codex.out_stand"))
-				if err := leaveProvider(); err != nil {
-					return err
-				}
-				if err := edit.SetTOMLTop(path,
-					edit.KV{Path: "openai_base_url", Value: at.codexURL()},
-					edit.KV{Path: "model", Value: v},
-				); err != nil {
-					return err
-				}
-				return settle()
+				return restoreOutOwn(v)
 			}
 			if err := edit.SetTOMLTop(path, edit.KV{Path: "model", Value: v}); err != nil {
 				return err
@@ -2010,11 +2098,38 @@ func codexIn(at place) *Agent {
 		}
 		return settle()
 	}
+	// takeOverOwn moves Codex off its held ChatGPT account onto magpie as its
+	// provider when Codex is on one of its own models beside the sign-in
+	// (joined, or beside after Codex switched back to an own model in
+	// config.toml): onto codex/<m> when magpie serves it while out, else onto
+	// another provider's model so the Codex app still sends.
+	takeOverOwn := func(m string) (bool, error) {
+		if isMagpie(m) || api() || !chatGPT() || !(joined() || beside()) || !outOn(m) {
+			return false, nil
+		}
+		if provider.CodexServesWhileOut(m) {
+			if id := codexOwnViaMagpie(m); id != "" {
+				stash(map[string]string{at.key("codex.out_own"): m})
+				return true, set(id)
+			}
+		}
+		if id := codexOtherModel(); id != "" {
+			stash(map[string]string{at.key("codex.out_own"): m, at.key("codex.out_stand"): id})
+			return true, set(id)
+		}
+		return false, nil
+	}
 
 	a := atomic(&Agent{
 		ID: "codex", Name: "Codex", Icon: "codex-color", Bin: "codex", Dir: dir, Path: path, signIn: "auth.json",
+		synced: codexSynced, syncedKeys: codexSyncedKeys,
 		Telemetry: codexTelemetry(at, path),
-		UA:        []string{"codex", "acp-extension-codex"}, // The ACP adapter's default client name becomes Codex's originator.
+		// Zed's ACP adapter's default client name becomes Codex's
+		// originator. The official adapter's, a scoped npm name
+		// (@agentclientprotocol/codex-acp), can't be listed here:
+		// usage.AgentOf reads a name up to its first "/". The gateway
+		// names it Codex's (gateway.codexNames).
+		UA: []string{"codex", "acp-extension-codex"},
 		// Codex as it was before magpie: its default puts it back as
 		// installed, OpenAI and its default model, where this brings back
 		// the provider and model the user had
@@ -2231,38 +2346,19 @@ func codexIn(at place) *Agent {
 				return set(m)
 			}
 			// the ChatGPT account ran out on one of Codex's own models,
-			// joined beside the sign-in (MasterYi on Discord: the Codex
-			// app greyed Send, a magpie model's turn too), as in #540
-			// below: magpie becomes Codex's provider on that model as
-			// magpie serves it, the one picked kept (codex.out_own) to go
-			// back to once the account has room. One magpie serves on no
-			// account of its own is left as it is, and so is one magpie
-			// could serve on that same account alone, with no fallback
-			// and no other account (provider.CodexServesWhileOut): every
-			// turn would be refused there too, and the takeover only hid
-			// the account and its reset and restarted the app twice
-			// (xiaoq6285 on Discord, one Plus account)
-			if m := get("model"); !isMagpie(m) && !api() && chatGPT() && joined() && out() && provider.CodexServesWhileOut(m) {
-				if id := codexOwnViaMagpie(m); id != "" {
-					stash(map[string]string{at.key("codex.out_own"): m})
-					return set(id)
-				}
-			}
-			// magpie can't serve the model picked on that account, but the
-			// Codex app greys Send for every model while the account is
-			// out (shamen, chenhan, xiaoq6285 on Discord): with a model of
-			// magpie's on no account of the held one, magpie becomes
-			// Codex's provider on that one so the user can send at all.
-			// This reverses f37742e14, which left Codex on its sign-in to
-			// keep the account's menu: a grey Send for every model costs
-			// more. Once per held/unheld transition: on the stand-in the
-			// model is magpie's, so the branch is not met again; the
-			// stand-in is kept (codex.out_stand) for the way back below.
-			if m := get("model"); !isMagpie(m) && !api() && chatGPT() && joined() && out() && !provider.CodexServesWhileOut(m) {
-				if id := codexOtherModel(); id != "" {
-					stash(map[string]string{at.key("codex.out_own"): m, at.key("codex.out_stand"): id})
-					return set(id)
-				}
+			// wired beside the sign-in (joined, or beside after Codex
+			// switched back to its own model; MasterYi on Discord: the Codex
+			// app greyed Send, a magpie model's turn too), as in #540 below:
+			// magpie becomes Codex's provider on that model as magpie serves
+			// it, the one picked kept (codex.out_own) to go back to once the
+			// account has room. When magpie can't serve that model while out
+			// (no fallback and no other account, or the model isn't listed on
+			// Codex in magpie), magpie becomes Codex's provider on another
+			// provider's model (codexOtherModel) so the user can send at all
+			// (shamen, chenhan, xiaoq6285 on Discord); with none in magpie,
+			// Codex stays on its sign-in.
+			if took, err := takeOverOwn(get("model")); took || err != nil {
+				return err
 			}
 			// put back before #540's way back, which would take
 			// codex/<model> for a magpie model picked beside the sign-in
@@ -2281,20 +2377,9 @@ func codexIn(at place) *Agent {
 					// disconnect): that stands
 					forget(at.key("codex.out_own"), at.key("codex.out_stand"))
 				case ending:
-					// back beside the sign-in on the one picked, as Join
-					// leaves it: Codex's own sign-in, magpie's models joined
-					forget(at.key("codex.out_own"), at.key("codex.out"), at.key("codex.out_stand"))
-					if err := leaveProvider(); err != nil {
-						return err
-					}
-					if err := edit.SetTOMLTop(path,
-						edit.KV{Path: "openai_base_url", Value: at.codexURL()},
-						edit.KV{Path: "model", Value: own},
-					); err != nil {
-						return err
-					}
-					stash(map[string]string{at.key("codex.joined"): "1"})
-					return settle()
+					// back beside the sign-in on the one picked, keeping
+					// joined or beside as it was before the takeover
+					return restoreOutOwn(own)
 				}
 			}
 			// the ChatGPT account ran out (of its allowance and its
@@ -2538,7 +2623,7 @@ func codexIn(at place) *Agent {
 				},
 				Options: func(map[string]string) []Option {
 					var out, groups []Option
-					for _, e := range provider.CodexSubagentModels() {
+					for _, e := range provider.CodexSubagentPicks() {
 						if e.Group != "" {
 							groups = append(groups, Option{Value: e.ID, Label: e.Name, Note: "routing group · via magpie",
 								Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
@@ -2566,7 +2651,7 @@ func codexIn(at place) *Agent {
 				Set: provider.SetCodexCompactModel,
 				Options: func(map[string]string) []Option {
 					var out, groups []Option
-					for _, e := range provider.CodexSubagentModels() {
+					for _, e := range provider.CodexSubagentPicks() {
 						if e.Group != "" {
 							groups = append(groups, Option{Value: e.ID, Label: e.Name, Note: "routing group · via magpie",
 								Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
@@ -2634,27 +2719,39 @@ func codexIn(at place) *Agent {
 				// room (requires_openai_auth, openaiAuth): Codex's
 				// getAuthStatus has no token for a provider without it, and
 				// the app lost its chats, projects and Chrome control
-				// (#1824, Qyburn3 on X). Kept in the stash, where set("")
-				// leaves it.
+				// (#1824, Qyburn3 on X); or magpie its provider with the
+				// app on no ChatGPT account (gateway), the accounts in
+				// magpie serving its models alone. Kept in the stash, where
+				// set("") leaves it.
 				Key: "login", Label: "sign-in", Quiet: true,
 				Get: func() string { return stashShared()[at.key("codex.login")] },
 				Set: func(v string) error {
-					if v != "" && v != "api" && v != "chatgpt" {
-						return fmt.Errorf("sign-in is api, chatgpt or empty (ChatGPT), not %q", v)
+					if v != "" && v != "api" && v != codexGatewayLogin && v != "chatgpt" {
+						return fmt.Errorf("sign-in is api, gateway, chatgpt or empty (ChatGPT), not %q", v)
 					}
 					stash(map[string]string{at.key("codex.login"): v})
 					m := get("model")
+					own := stashShared()[at.key("codex.out_own")]
 					switch {
-					case v != "api" && codexOwnOf(m) != "":
+					case !codexAPILogin(v) && !out() && asProvider() && stashShared()[at.key("codex.out")] == "1" && own != "" &&
+						(codexOwnOf(m) == own || m == stashShared()[at.key("codex.out_stand")]):
+						// ending a takeover (Keep on ChatGPT): put back the
+						// own model it replaced, whether codex/<model> or a
+						// stand-in model
+						return set(own)
+					case !codexAPILogin(v) && !out() && codexOwnOf(m) != "":
 						// back beside the sign-in, Codex's own model goes to
 						// OpenAI itself again, not by a hop through magpie
 						return set(codexOwnOf(m))
 					case isMagpie(m):
 						return set(m)
-					case v == "api" && codexOwnViaMagpie(m) != "":
+					case codexAPILogin(v) && codexOwnViaMagpie(m) != "":
 						// magpie API on one of Codex's own models: wired as
 						// for magpie's, so its models are in Codex's picker
 						return set(m)
+					case v == "":
+						_, err := takeOverOwn(m)
+						return err
 					}
 					return nil
 				},
@@ -2663,6 +2760,7 @@ func codexIn(at place) *Agent {
 						{Value: "", Label: "ChatGPT", Note: "magpie's models join Codex's own; Codex stays signed in to ChatGPT, and while the Codex app blocks its account (out of allowance, no credits left) magpie is Codex's provider, so the app still sends"},
 						{Value: "chatgpt", Label: "Always ChatGPT", Note: "as ChatGPT, and kept so while the Codex app blocks its account: magpie never becomes Codex's provider. The Codex app may then send nothing till the account has room; Codex CLI goes on through magpie"},
 						{Value: "api", Label: "magpie API", Note: "magpie is Codex's provider, with magpie's models only; the Codex app keeps its ChatGPT account (its chats, projects and Chrome control) while the account has room"},
+						{Value: codexGatewayLogin, Label: "magpie gateway", Note: "magpie is Codex's provider, with magpie's models only, and the Codex app signs in through magpie's gateway too: ChatGPT accounts added in magpie only serve magpie's models. The app has none of its ChatGPT chats, projects or Chrome control"},
 					}
 				},
 			},
@@ -2672,7 +2770,18 @@ func codexIn(at place) *Agent {
 	// base URL beside its sign-in, or for failover alone, reads as not wired
 	// yet is managed there (switching then left config.toml's wiring behind,
 	// and Codex on its own list; kakzyanaba on X)
-	a.Fields = append(a.Fields, codexScopeField(at, func() bool { return a.Wired() || a.Routed() || a.FailingOver() }))
+	a.Fields = append(a.Fields, codexScopeField(at, func() *Agent { return a }, func() bool { return a.Wired() || a.Routed() || a.FailingOver() }))
+	// the footer's quota (codex_statusline.go), taken out with magpie
+	statusField := codexStatusField(at, path, onHere)
+	a.Fields = append(a.Fields, statusField)
+	if unwire := a.Unwire; unwire != nil {
+		a.Unwire = func() error {
+			if err := unwire(); err != nil {
+				return err
+			}
+			return statusField.Set("")
+		}
+	}
 	// this machine's Codex: the address its config keeps is tried (Drift),
 	// and moved to WSL's new one when that changed (#1013)
 	if at.spell == nil {
@@ -2683,6 +2792,14 @@ func codexIn(at place) *Agent {
 	a.move = func(from, to string) error { return codexMoveGateway(path, from, to) }
 	return a
 }
+
+// codexGatewayLogin is Codex's sign-in field set to magpie gateway: magpie
+// API with the Codex app on magpie's gateway rather than a ChatGPT account.
+const codexGatewayLogin = "gateway"
+
+// codexAPILogin is whether the sign-in field v has magpie as Codex's
+// provider whatever its sign-in: magpie API or magpie gateway.
+func codexAPILogin(v string) bool { return v == "api" || v == codexGatewayLogin }
 
 // ccSwitchOfficial is the provider id CC Switch 3.17 to 3.20 gave the
 // official ChatGPT account through its local proxy.
@@ -3230,8 +3347,8 @@ func codexFailover() bool {
 // and keeps it, and KeepCodexDaemonCurrent ends with magpie, so it is
 // restarted here, when no session is on it (thisisvainxx on X: back on
 // its own config, Codex took "several restarts"). ended says it took
-// failover out: a thread open in the Codex app still sends to the
-// gateway's address, which the caller leaves a relay at (codexrelay).
+// failover out. The removed endpoint is remembered for RelayOpenCodex:
+// a thread open in the Codex app can still send to the gateway's address.
 func EndCodexFailover() (ended bool, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -3261,32 +3378,25 @@ func TakeCodexLeftovers() (bool, error) {
 	return codex(home).TakeLeftovers()
 }
 
-// RelayOpenCodex leaves a relay at the gateway's address for the Codex
-// processes running as magpie quits (codexrelay.Start), when the address
-// is this computer's own and Codex is running at all.
-func RelayOpenCodex() error {
-	u, err := url.Parse(gateway.URL())
-	if err != nil {
-		return err
+// deskSlugs is the models a list for the Codex app names, sorted; "" for
+// one that can't be read. Their order, efforts, names and text changing
+// is no new list for a running app-server: its next launch reads them.
+func deskSlugs(b []byte) string {
+	var l struct {
+		Models []struct {
+			Slug string `json:"slug"`
+		} `json:"models"`
 	}
-	if ip := net.ParseIP(u.Hostname()); !strings.EqualFold(u.Hostname(), "localhost") && (ip == nil || !ip.IsLoopback()) {
-		return nil
+	if json.Unmarshal(b, &l) != nil {
+		return ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	pids := codexPIDs(ctx)
-	if len(pids) == 0 {
-		return nil
+	slugs := make([]string, 0, len(l.Models))
+	for _, m := range l.Models {
+		slugs = append(slugs, m.Slug)
 	}
-	return startRelay(u.Host, pids)
+	slices.Sort(slugs)
+	return strings.Join(slugs, "\n")
 }
-
-// startRelay and codexPIDs are vars so tests start no relay and list
-// Codex processes of their own.
-var (
-	startRelay = codexrelay.Start
-	codexPIDs  = provider.CodexPIDs
-)
 
 // CodexDesktopList is the list a Codex beside its ChatGPT sign-in is
 // handed, as the file the Codex app reads it from (deskList); ok false

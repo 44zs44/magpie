@@ -251,7 +251,7 @@ func TestReasoningReplyTimedByItsAnswer(t *testing.T) {
 			p = q
 		}
 	}
-	if p.DecodeMs != ms || p.DecodeOut != out {
+	if p.DecodeMs != ms || p.DecodeOut != out || p.TPS != m.Speed() {
 		t.Fatalf("part: %+v", p)
 	}
 	for _, c := range []struct {

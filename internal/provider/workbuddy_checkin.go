@@ -447,8 +447,10 @@ func wbCheckinFailed(err error) WorkBuddyCheckin {
 }
 
 // unanswered is Bun's and Node's words for a fetch that got no reply: no
-// name lookup, no connection, or one closed before the answer.
-var unanswered = lazyre.New(`\b(ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ConnectionRefused|ConnectionClosed|FailedToOpenSocket)\b|Unable to connect|socket connection was closed unexpectedly`)
+// name lookup, no connection, or one closed or mangled before the answer
+// (EPROTO: Bun 1.4.4's word for a TLS stream broken under it, which 1.4.3
+// said as ECONNRESET).
+var unanswered = lazyre.New(`\b(ECONNRESET|EPROTO|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ConnectionRefused|ConnectionClosed|FailedToOpenSocket)\b|Unable to connect|socket connection was closed unexpectedly`)
 
 // CheckInWorkBuddy checks each WorkBuddy (China) account in use in for
 // today now, those not in yet, and says how each stands.
@@ -662,8 +664,12 @@ func (l *wbCheckinLoop) tick(ctx context.Context, c checkinRunner) []WorkBuddyCh
 		return nil
 	}
 	l.last, l.again = now, time.Time{}
-	cx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
+	cx := ctx
+	if _, ok := c.(checkinRoundUnbounded); !ok {
+		var cancel context.CancelFunc
+		cx, cancel = context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+	}
 	rs := c.checkinNow(cx, false)
 	// and at the user's time of day, when the day's first ask waits for it
 	if g := checkinGate(now); g.After(now) && (l.again.IsZero() || g.Before(l.again)) {

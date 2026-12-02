@@ -26,7 +26,7 @@ const order = [
   { id: "codex@team", provider: "codex", name: "Codex", who: "a-much-longer-name@team.example.com", kind: "account", agent: "codex", model: M, known: true, used: 20 },
 ];
 // the reporter's request: 41 s, 197.5k tokens, its first token at 35 s,
-// 240 written in the 6 s after it (40 tok/s), 98% of its prompt cached
+// 240 over the whole 41 s (6 tok/s), 98% of its prompt cached
 const first = (done) => ({
   id: 1, seq: 1, time: ago(42), agent: "codex", model: M, provider: "codex", done, status: done ? 200 : 0, ms: done ? 41000 : 0,
   tokens: done ? 197500 : 0, out: done ? 240 : 0, effort: "high",
@@ -91,7 +91,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const live = { pending: [], queued: [], seq: 0 };
         await page.route("**/*", serve(lang, live));
         const send = (...routes) => {
-          const d = { mine: true, now: new Date().toISOString(), seq: ++live.seq, totals: { requests: live.seq, rerouted: 0, errors: 0 }, routes };
+          // The gateway stamps every changed route with its latest trace seq.
+          const d = { mine: true, now: new Date().toISOString(), seq: ++live.seq, totals: { requests: live.seq, rerouted: 0, errors: 0 },
+            routes: routes.map((r) => ({ ...r, seq: live.seq })) };
           const r = live.pending.shift();
           if (r) r.fulfill({ json: d }); else live.queued.push(d);
         };

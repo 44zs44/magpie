@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/codexcat"
 	"github.com/yetone/magpie/internal/lazyre"
@@ -50,8 +52,52 @@ func codexSign(token func(context.Context) (tok, accountID string, err error)) f
 		}
 		req.Header.Set("Accept", "text/event-stream")
 		sessionHeaders(req.Header, body)
+		if strings.HasSuffix(req.URL.Path, "/responses") {
+			CodexRoutingHint(req.Header, body)
+		}
 		return nil
 	}
+}
+
+// CodexRoutingHintHeader is the header Codex names a turn's model and
+// service tier in for the ChatGPT backend.
+const CodexRoutingHintHeader = "X-Codex-Routing-Hint"
+
+// CodexRoutingHint says in h the model and service tier body goes out at,
+// as Codex 0.17x says them on each turn to the ChatGPT backend (codex-rs
+// core/src/client.rs build_routing_hint_header, over HTTP and in the
+// WebSocket's handshake): "model=<model>;tier=<service_tier>", or
+// "model=<model>" with no tier. Codex sends none with the guardian's
+// reviews (x-codex-guardian: reviewer), nor with a request through a
+// provider of its own (model_provider = "magpie"), which is how a Codex
+// not signed in to ChatGPT reaches magpie's accounts.
+//
+// It is said from the body that goes, not taken from Codex's: magpie
+// changes the tier on the way (the Codex service tier setting, Ultrafast
+// sent as priority to an account whose plan lacks it, a model without it,
+// the Ultra pick) and the model too (a fallback, a group), and a hint
+// naming the tier or model the body doesn't ask is not what Codex ever
+// sends (PaulT on Discord: gpt-6.2-astra at Ultrafast on two Pro accounts
+// kept answering 529 server_is_overloaded).
+func CodexRoutingHint(h http.Header, body []byte) {
+	h.Del(CodexRoutingHintHeader)
+	if h.Get("X-Codex-Guardian") == "reviewer" {
+		return
+	}
+	model := gjson.GetBytes(body, "model")
+	if model.Type != gjson.String || model.Str == "" {
+		return
+	}
+	v := "model=" + model.Str
+	if tier := gjson.GetBytes(body, "service_tier"); tier.Type == gjson.String && tier.Str != "" {
+		v += ";tier=" + tier.Str
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] > 0x7e {
+			return
+		}
+	}
+	h.Set(CodexRoutingHintHeader, v)
 }
 
 // codexClientHeaders are what every request Codex CLI makes carries,
@@ -317,12 +363,23 @@ func codexInstructions(model string) string {
 // the sampling knobs, explicit cache options and any service tier but
 // Fast's ("fast" sent as "priority") and Ultrafast's.
 func codexBody(body []byte) []byte {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var m map[string]any
-	if dec.Decode(&m) != nil || m == nil {
-		return body
+	m, ok := decodeObject(body)
+	if !ok {
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		if dec.Decode(&m) != nil || m == nil {
+			return body
+		}
 	}
+	if out := codexBodyOf(m); out != nil {
+		return out
+	}
+	return body
+}
+
+// codexBodyOf is codexBody's request from the body's decoded object, or
+// nil if it can't be encoded.
+func codexBodyOf(m map[string]any) []byte {
 	// prompt_cache_options, which pi-ai sends as {"mode":"explicit"}: the
 	// ChatGPT backend turns it away on every model it serves ("is not
 	// supported on this model", 400, tried 2026-10-14 on gpt-5.5,
@@ -393,6 +450,9 @@ func codexBody(body []byte) []byte {
 	// a call's name the backend refuses, in a history another provider's
 	// model wrote, turned the whole request away (codex_names.go)
 	codexToolNames(m)
+	// and a tool's schema the backend's strict mode can't compile, a
+	// oneOf above all, turned it away too (codex_strict.go)
+	codexToolStrict(m)
 	if _, ok := m["parallel_tool_calls"]; !ok {
 		m["parallel_tool_calls"] = true
 	}
@@ -423,7 +483,7 @@ func codexBody(body []byte) []byte {
 	}
 	out, err := json.Marshal(m)
 	if err != nil {
-		return body
+		return nil
 	}
 	return out
 }

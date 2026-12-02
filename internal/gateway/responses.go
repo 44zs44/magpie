@@ -171,6 +171,25 @@ func searchFound(tools []rTool) string {
 	return "These tools are now available to call: " + strings.Join(names, ", ")
 }
 
+// foundNames are the names the tools a search found are offered under, a
+// namespace's flat (flatName), to say where they load (Part.Loads).
+func foundNames(tools []rTool) []string {
+	var names []string
+	for _, t := range tools {
+		switch t.Type {
+		case "function", "custom":
+			names = append(names, t.Name)
+		case "namespace":
+			for _, nt := range t.Tools {
+				if nt.Type == "function" || nt.Type == "custom" {
+					names = append(names, flatName(t.Name, nt.Name))
+				}
+			}
+		}
+	}
+	return names
+}
+
 // flatName is the name a namespaced tool is offered to a model under,
 // namespace__name, the same a Grok subscription is offered it under.
 // unsealed is a tool's parameters without the "encrypted" marks Codex puts
@@ -476,7 +495,10 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 				r.Messages = append(r.Messages, Message{Role: "assistant", Parts: []Part{{Kind: ToolCall, ID: it.CallID, Name: toolSearch, Args: parseArgs(string(it.Arguments))}}})
 			case it.Type == "tool_search_output":
 				found = append(found, it.Tools...)
-				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: it.CallID, Text: searchFound(it.Tools)}}})
+				// the tools it found, loaded here: where the upstream takes
+				// them in place (Request.LoadedInPlace) they go after this
+				// result, and the tools and earlier items keep the prefix
+				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: it.CallID, Text: searchFound(it.Tools), Loads: foundNames(it.Tools)}}})
 			case (it.Type == "function_call_output" || it.Type == "custom_tool_call_output") && facts:
 				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: it.CallID}}})
 			case it.Type == "function_call_output" || it.Type == "custom_tool_call_output":
@@ -567,11 +589,14 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 				r.WebAccess = t.ExternalWebAccess
 			}
 		}
+		// a tool a search found is loaded where its result is
+		// (Part.Loads), not from the start
+		searched := i >= sent
 		switch t.Type {
 		case "function":
-			offer(i, Tool{Name: t.Name, Description: t.Description, Schema: unsealed(t.Parameters), Strict: t.Strict != nil && *t.Strict}, nsTool{})
+			offer(i, Tool{Name: t.Name, Description: t.Description, Schema: unsealed(t.Parameters), Strict: t.Strict != nil && *t.Strict, Deferred: searched}, nsTool{})
 		case "custom":
-			offer(i, Tool{Name: t.Name, Description: customDescription(t), Schema: customSchema}, nsTool{Name: t.Name, Custom: true})
+			offer(i, Tool{Name: t.Name, Description: customDescription(t), Schema: customSchema, Deferred: searched}, nsTool{Name: t.Name, Custom: true})
 		case "namespace":
 			// offered flat, as few models know namespaces; a call is given
 			// its namespace back on the way out
@@ -579,9 +604,9 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 				flat := flatName(t.Name, nt.Name)
 				switch nt.Type {
 				case "function":
-					offer(i, Tool{Name: flat, Description: nt.Description, Schema: unsealed(nt.Parameters), Strict: nt.Strict != nil && *nt.Strict}, nsTool{Namespace: t.Name, Name: nt.Name})
+					offer(i, Tool{Name: flat, Description: nt.Description, Schema: unsealed(nt.Parameters), Strict: nt.Strict != nil && *nt.Strict, Deferred: searched}, nsTool{Namespace: t.Name, Name: nt.Name})
 				case "custom":
-					offer(i, Tool{Name: flat, Description: customDescription(nt), Schema: customSchema}, nsTool{Namespace: t.Name, Name: nt.Name, Custom: true})
+					offer(i, Tool{Name: flat, Description: customDescription(nt), Schema: customSchema, Deferred: searched}, nsTool{Namespace: t.Name, Name: nt.Name, Custom: true})
 				}
 			}
 		case toolSearch:
@@ -712,6 +737,8 @@ func searchRoundsBack(msgs []Message, name string) []Message {
 }
 
 func isSearch(p Part) bool { return p.Kind == Search }
+
+func isResult(p Part) bool { return p.Kind == ToolResult }
 
 // claudeSigned is thinking Claude signed, or its redacted_thinking.
 func claudeSigned(p Part) bool {
@@ -1074,12 +1101,21 @@ func withoutSearchCalls(body []byte) []byte {
 }
 
 // mergeTurns joins consecutive messages of the same role, since the
-// Responses API splits an assistant turn into one item per part.
+// Responses API splits an assistant turn into one item per part. A user
+// message joined after tool results is marked where it begins (opens): the
+// message Codex sends next after a turn that ended on its tool results —
+// interrupted, or failed with no answer — is the user's next turn, as a
+// message after a Chat tool message or an Anthropic tool_result message
+// is, and turnIn tells it so.
 func mergeTurns(msgs []Message) []Message {
 	var out []Message
 	for _, m := range msgs {
 		if n := len(out); n > 0 && out[n-1].Role == m.Role && (m.Role == "user" || m.Role == "assistant") {
+			at := len(out[n-1].Parts)
 			out[n-1].Parts = append(out[n-1].Parts, m.Parts...)
+			if m.Role == "user" && len(m.Parts) > 0 && !slices.ContainsFunc(m.Parts, isResult) && slices.ContainsFunc(out[n-1].Parts[:at], isResult) {
+				out[n-1].Parts[at].opens = true
+			}
 			continue
 		}
 		out = append(out, m)
@@ -1569,8 +1605,9 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 	if r.Fast && (host == "chatgpt.com" || host == "api.openai.com") {
 		out["service_tier"] = "priority"
 	}
-	// Ultrafast only the ChatGPT backend offers
-	if r.Ultrafast && host == "chatgpt.com" {
+	// Ultrafast the ChatGPT backend offers, and OpenAI's API on the models
+	// its Ultrafast mode names (OoopsHh on X); elsewhere it goes as Fast
+	if r.Ultrafast && (host == "chatgpt.com" || host == "api.openai.com" && provider.OpenAIUltra(model)) {
 		out["service_tier"] = "ultrafast"
 	}
 	if r.OwnTier && r.Tier != "" {
@@ -1640,6 +1677,12 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 		out["include"] = include
 	}
 	b, _ := marshalBody(out, "input")
+	// an item a steer or a notice put inside a run of calls and results
+	// goes after the run, as a relayed request's does (joinToolRuns):
+	// a strict upstream reads the run as ended there and refuses the
+	// call's own answer "No tool output found for tool call <id>", every
+	// turn of the conversation after (#7975)
+	b = joinToolRuns(b)
 	// a call the client left unanswered (a turn it interrupted) gets its
 	// synthetic result, as buildChat's pairToolMessages and
 	// buildAnthropic's pairToolBlocks give one: the Responses API refuses
@@ -1672,6 +1715,8 @@ type rUsage struct {
 	OutputTokensDetails struct {
 		ReasoningTokens int `json:"reasoning_tokens"`
 	} `json:"output_tokens_details"`
+	// Quota: as cUsage's, read and never told
+	Quota json.RawMessage `json:"quota,omitempty"`
 }
 
 // usage: input_tokens is the whole prompt, what was read from the cache and
@@ -1679,7 +1724,7 @@ type rUsage struct {
 func (u rUsage) usage() Usage {
 	d := u.InputTokensDetails
 	return Usage{Input: max(u.InputTokens-d.CachedTokens-d.CacheWriteTokens, 0), Output: u.OutputTokens,
-		CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens}
+		CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens, Counted: quotaModel(u.Quota)}
 }
 
 func (u Usage) responses() map[string]any {
@@ -2042,7 +2087,10 @@ func (d *responsesDecoder) decode(data string, emit func(Event)) error {
 			if status == 0 {
 				status, said = fs, fsaid
 			}
-			emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said})
+			if status == 0 {
+				status = namedEventStatus(data)
+			}
+			emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said, Resets: saidResets(data, time.Now())})
 			return nil
 		}
 		// the reply ends: every call still waiting goes before its stop
@@ -2078,7 +2126,10 @@ func (d *responsesDecoder) decode(data string, emit func(Event)) error {
 		if status == 0 {
 			status, said = fs, fsaid
 		}
-		emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said})
+		if status == 0 {
+			status = namedEventStatus(data)
+		}
+		emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said, Resets: saidResets(data, time.Now())})
 	}
 	return nil
 }
@@ -2107,11 +2158,23 @@ func requestRefused(data string) (int, json.RawMessage) {
 // to the hold that decides whether to ask again, not as magpie's api_error
 // (magpie-releases#18). Without Said it is left as it was.
 func saidError(failed map[string]any, said json.RawMessage) {
-	e := gjson.GetBytes(said, "error")
+	e := topGet(said, "error")
 	for _, k := range []string{"type", "code", "param"} {
 		if v := e.Get(k); v.Type == gjson.String && v.String() != "" {
 			failed[k] = v.String()
 		}
+	}
+}
+
+// resetsSaid puts on failed, an error event magpie writes, when the limit
+// that refused the request renews, as the upstream said it (Event.Resets,
+// in unix seconds, ChatGPT's resets_at): held before the reply began, the
+// event is what the rest is read from (resetsIn), and without it a Claude
+// Code turn on doubao-work's spent month rested a quarter of an hour
+// (aaron0x10 on X).
+func resetsSaid(failed map[string]any, t time.Time) {
+	if !t.IsZero() {
+		failed["resets_at"] = t.Unix()
 	}
 }
 
@@ -2169,7 +2232,7 @@ func callTo(item map[string]any, name string, named map[string]nsTool) map[strin
 		// Codex runs its tool search itself, from the item it knows it by
 		args, _ := item["arguments"].(string)
 		delete(item, "name")
-		item["type"], item["execution"], item["arguments"] = "tool_search_call", "client", parseArgs(args)
+		item["type"], item["execution"], item["arguments"] = "tool_search_call", "client", searchCallArgs(args)
 	} else if q.Custom {
 		// a custom tool's call carries its free-form input, not arguments
 		args, _ := item["arguments"].(string)
@@ -2482,6 +2545,7 @@ func (e *responsesEncoder) event(ev Event) {
 		}
 		failed := map[string]any{"code": code, "message": ev.Text}
 		saidError(failed, ev.Said)
+		resetsSaid(failed, ev.Resets)
 		e.send("response.failed", map[string]any{"response": e.response("failed", map[string]any{"error": failed})})
 	}
 	e.col.add(ev)

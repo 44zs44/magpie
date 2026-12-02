@@ -30,6 +30,7 @@ type resumeHarness struct {
 	extra  string  // fields each request has besides its own, each with a comma after it
 	from   string  // the requests' address, "" for httptest's (another computer's)
 	who    *caller // who the requests are recorded as, as withCaller notes it; nil for none
+	ua     string  // the requests' User-Agent, "" for none
 }
 
 func newResumeHarness(t *testing.T) *resumeHarness {
@@ -120,6 +121,9 @@ func (h *resumeHarness) ask(system string, said ...string) {
 	rec := httptest.NewRecorder()
 	var u Usage
 	r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+	if h.ua != "" {
+		r.Header.Set("User-Agent", h.ua)
+	}
 	if h.who != nil {
 		r = r.WithContext(context.WithValue(r.Context(), callerCtx{}, *h.who))
 	}
@@ -355,7 +359,7 @@ func TestClaudeOldSessionsAreSwept(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("x"), 0o600)
 	long := time.Now().Add(-2 * idleLongest)
 	os.Chtimes(old, long, long)
-	newSubscriptionBridge().sweepSessions([]string{dir})
+	newSubscriptionBridge().sweepSessions([]string{dir}, false)
 	// The sweep removes the session's file, then its folder: wait for both.
 	gone := func(p string) bool { _, err := os.Stat(p); return os.IsNotExist(err) }
 	eventually(t, "the old session stayed", func() bool { return gone(old) && gone(filepath.Join(dir, "old")) })

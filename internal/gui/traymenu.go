@@ -43,6 +43,13 @@ var trayZh = map[string]string{
 	"%s tokens (%s)":                      "%s token（%s）",
 	"Today: no requests yet":              "今天：还没有请求",
 	"Today: %s":                           "今天：%s",
+	// the tooltip's warning (trayEgressTip)
+	"Claude's way out to the internet is in %s, outside Anthropic's supported regions": "Claude 的网络出口在 %s，不在 Anthropic 支持的地区内",
+	"Claude's way out to the internet is %s, outside the ways out you allowed":         "Claude 的网络出口在 %s，不在你允许的出口内",
+
+	// a ticked card magpie reads no usage of (trayWithheld, plugins#1761)
+	"magpie doesn't read its usage: reading it can get the account suspended": "magpie 不读取它的额度：读取可能导致账号被封",
+	"magpie reads its usage only when you refresh it":                         "magpie 只在你刷新时读取它的额度",
 }
 
 // trayZhTW is the tray menu in Traditional Chinese, with Taiwan's words.
@@ -79,6 +86,13 @@ var trayZhTW = map[string]string{
 	"%s tokens (%s)":                      "%s token（%s）",
 	"Today: no requests yet":              "今天：還沒有請求",
 	"Today: %s":                           "今天：%s",
+	// the tooltip's warning (trayEgressTip)
+	"Claude's way out to the internet is in %s, outside Anthropic's supported regions": "Claude 的網路出口在 %s，不在 Anthropic 支援的地區內",
+	"Claude's way out to the internet is %s, outside the ways out you allowed":         "Claude 的網路出口在 %s，不在你允許的出口內",
+
+	// a ticked card magpie reads no usage of (trayWithheld, plugins#1761)
+	"magpie doesn't read its usage: reading it can get the account suspended": "magpie 不讀取它的額度：讀取可能導致帳號被停權",
+	"magpie reads its usage only when you refresh it":                         "magpie 只在你重新整理時讀取它的額度",
 }
 
 // trayJa is the tray menu in Japanese.
@@ -115,6 +129,13 @@ var trayJa = map[string]string{
 	"%s tokens (%s)":                      "%s トークン（%s）",
 	"Today: no requests yet":              "今日：まだリクエストはありません",
 	"Today: %s":                           "今日：%s",
+	// the tooltip's warning (trayEgressTip)
+	"Claude's way out to the internet is in %s, outside Anthropic's supported regions": "Claude のネットワーク出口が %s にあり、Anthropic のサポート対象地域外です",
+	"Claude's way out to the internet is %s, outside the ways out you allowed":         "Claude のネットワーク出口が %s にあり、許可した出口に含まれていません",
+
+	// a ticked card magpie reads no usage of (trayWithheld, plugins#1761)
+	"magpie doesn't read its usage: reading it can get the account suspended": "magpie はこの利用枠を読み取りません：読み取るとアカウントが停止されるおそれがあります",
+	"magpie reads its usage only when you refresh it":                         "magpie はこの利用枠を更新したときだけ読み取ります",
 }
 
 // trayDe is the tray menu in German.
@@ -151,6 +172,13 @@ var trayDe = map[string]string{
 	"%s tokens (%s)":                      "%s Token (%s)",
 	"Today: no requests yet":              "Heute: noch keine Anfragen",
 	"Today: %s":                           "Heute: %s",
+	// the tooltip's warning (trayEgressTip)
+	"Claude's way out to the internet is in %s, outside Anthropic's supported regions": "Claudes Weg ins Internet führt über %s, außerhalb der von Anthropic unterstützten Regionen",
+	"Claude's way out to the internet is %s, outside the ways out you allowed":         "Claudes Weg ins Internet führt über %s, keinen der von dir erlaubten Ausgänge",
+
+	// a ticked card magpie reads no usage of (trayWithheld, plugins#1761)
+	"magpie doesn't read its usage: reading it can get the account suspended": "magpie liest dieses Kontingent nicht: Das Lesen kann das Konto sperren lassen",
+	"magpie reads its usage only when you refresh it":                         "magpie liest dieses Kontingent nur, wenn du es aktualisierst",
 }
 
 // trayWords are the tray menu's and the tray icon's tooltip's

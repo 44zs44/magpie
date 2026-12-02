@@ -37,7 +37,10 @@ type pluginSubJSON struct {
 	Methods  []plugin.Method `json:"methods"`
 	SignedIn bool            `json:"signedIn"`
 	Single   bool            `json:"single,omitempty"`
-	Models   int             `json:"models"`
+	// Keys says every saved account is an API key (#7819), so the editor
+	// names them Keys; OAuth, mixed and no accounts keep Accounts.
+	Keys   bool `json:"keys,omitempty"`
+	Models int  `json:"models"`
 	// Importable says its accounts can be brought in from a file
 	// (auth.import); ImportFrom(s) is which file, as the plugin says it
 	Importable  bool              `json:"importable,omitempty"`
@@ -92,7 +95,7 @@ func pluginSubs() []pluginSubJSON {
 		}
 		out = append(out, pluginSubJSON{
 			ID: provider.PluginID(pp.ID), PID: pp.ID, Name: pp.Name, Icon: pluginIcon(pp), Spec: pp.Spec,
-			Methods: pp.Methods, SignedIn: pp.SignedIn, Single: pp.Single, Models: len(pp.Models), Options: opts,
+			Methods: pp.Methods, SignedIn: pp.SignedIn, Single: pp.Single, Keys: len(pp.Accounts) > 0 && !slices.ContainsFunc(pp.Accounts, func(a plugin.Account) bool { return a.Type != "api" }), Models: len(pp.Models), Options: opts,
 			Importable: pp.Importable, ImportFrom: pp.ImportFrom, ImportFroms: pp.ImportFroms,
 		})
 	}
@@ -131,6 +134,15 @@ type pluginEntryJSON struct {
 	Serves []string `json:"serves,omitempty"`
 	// AutoUpdated is the update magpie made to it by itself lately
 	AutoUpdated *plugin.Updated `json:"autoUpdated,omitempty"`
+	// Looked is when npm or its repository was last asked for its newest
+	// version, and whether that ask got an answer: its page's Last checked
+	Looked *plugin.Look `json:"looked,omitempty"`
+	// Auto is whether magpie updates it by itself (plugin.AutoUpdates):
+	// the user's own choice (Entry's autoUpdate), else magpie's default
+	Auto bool `json:"auto"`
+	// Pinned is whether its spec names a version (plugin.Pinned): it
+	// stays at it, and takes no automatic updates choice
+	Pinned bool `json:"pinned,omitempty"`
 	// Middleware is the gateway middleware it has, run in the gateway
 	// rather than the host: its hooks, how often they ran and how long
 	// they took, and why it didn't load
@@ -195,6 +207,8 @@ type pluginPageInfoJSON struct {
 	Title    string   `json:"title,omitempty"`
 	Replaces string   `json:"replaces,omitempty"` // the built-in page it takes the place of
 	Reads    []string `json:"reads"`
+	Hooks    bool     `json:"hooks,omitempty"`
+	Service  bool     `json:"service,omitempty"`
 }
 
 // pluginPanelInfoJSON is a panel a plugin adds, as its row says it.
@@ -240,6 +254,10 @@ type pluginsJSON struct {
 	// failed install's, from before magpie took them out), each with a
 	// Remove: Bun installs every one again at every install
 	Leftovers []plugin.Leftover `json:"leftovers"`
+	// JSRoutings: the routings JS gateway plugins serve now, as in the
+	// state, so one a plugin installed or switched on here serves is in
+	// every routing picker at once
+	JSRoutings []middleware.Routing `json:"jsRoutings"`
 }
 
 // registryJSON is plugin.Registry with its file's path as the page shows it.
@@ -252,7 +270,7 @@ func registryJSON() plugin.RegistryInUse {
 }
 
 func pluginsState(ctx context.Context, w Windows) pluginsJSON {
-	s := pluginsJSON{Plugins: []pluginEntryJSON{}, Bun: plugin.HasBun(), BunVer: plugin.BunInUse(), Movable: provider.MoveCandidates(), Picker: w != nil && !isWeb(w), Mirror: settings.Shared().ChinaMirror, Registry: registryJSON(), Leftovers: plugin.Leftovers()}
+	s := pluginsJSON{Plugins: []pluginEntryJSON{}, Bun: plugin.HasBun(), BunVer: plugin.BunInUse(), Movable: provider.MoveCandidates(), Picker: w != nil && !isWeb(w), Mirror: settings.Shared().ChinaMirror, Registry: registryJSON(), Leftovers: plugin.Leftovers(), JSRoutings: middleware.Routings()}
 	if s.Leftovers == nil {
 		s.Leftovers = []plugin.Leftover{}
 	}
@@ -321,8 +339,9 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 			break
 		}
 	}
+	looks := plugin.PendingUpdates().Looked
 	for _, e := range l.Plugins {
-		j := pluginEntryJSON{Entry: e, Error: errs[e.Spec], Providers: names[e.Spec], Version: plugin.Installed(e.Spec), Named: answered, OwnName: plugin.InstalledName(e.Spec)}
+		j := pluginEntryJSON{Entry: e, Error: errs[e.Spec], Providers: names[e.Spec], Version: plugin.Installed(e.Spec), Named: answered, OwnName: plugin.InstalledName(e.Spec), Auto: plugin.AutoUpdates(e), Pinned: plugin.Pinned(e.Spec)}
 		if plugin.Gateway(plugin.Target(e.Spec)) != "" {
 			j.IsGateway = true
 			j.GatewayOnly = plugin.GatewayOnly(plugin.Target(e.Spec))
@@ -347,6 +366,9 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 		if u, ok := plugin.LastUpdated(plugin.Name(e.Spec), time.Now().Add(-autoUpdatedFor)); ok && !plugin.IsPath(e.Spec) {
 			j.AutoUpdated = &u
 		}
+		if lk, ok := looks[e.Spec]; ok && !plugin.IsPath(e.Spec) {
+			j.Looked = &lk
+		}
 		if m, ok := mws[e.Spec]; ok {
 			j.Middleware = &m
 		}
@@ -358,6 +380,15 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 		// one whose providers are known, as those are named in the
 		// background and the button would come and go with them
 		j.OptionsExample = plugin.OptionsExample(plugin.Target(e.Spec))
+		if p, _ := plugin.PrivacyModels(plugin.Target(e.Spec)); p != nil {
+			j.InMagpieOnly = plugin.InMagpieOnly(plugin.Target(e.Spec))
+			if j.InMagpieOnly {
+				j.Named = false
+			}
+			if j.OptionsExample == nil {
+				j.OptionsExample = map[string]any{"models": []any{}}
+			}
+		}
 		if file, _ := plugin.Agent(plugin.Target(e.Spec)); file != "" {
 			j.IsAgent = true
 			j.InMagpieOnly = plugin.InMagpieOnly(plugin.Target(e.Spec))
@@ -371,7 +402,7 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 				reads = []string{}
 			}
 			if w.Page != nil {
-				j.Page = &pluginPageInfoJSON{Title: w.Page.Title, Replaces: w.Page.Replaces, Reads: reads}
+				j.Page = &pluginPageInfoJSON{Title: w.Page.Title, Replaces: w.Page.Replaces, Reads: reads, Hooks: w.Hooks, Service: w.Page.Service != nil}
 			}
 			for _, p := range w.Panels {
 				j.Panels = append(j.Panels, pluginPanelInfoJSON{Slot: p.Slot, Title: p.Title})
@@ -628,7 +659,21 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 		if r.URL.Query().Get("again") != "" {
 			plugin.TaggedAskAgain()
 		}
-		got, err := plugin.TaggedRepos(r.Context())
+		// what was had before, at once, when it is older than its ten
+		// minutes: the page then asks again with wait, and redraws with
+		// what GitHub says (a first ask goes through the 7.7MB list and
+		// every repository's icon)
+		var got []plugin.Tagged
+		var err error
+		stale := false
+		if r.URL.Query().Get("again") == "" && r.URL.Query().Get("wait") == "" {
+			if l, fresh, why := plugin.TaggedStanding(); l != nil && !fresh {
+				got, err, stale = l, why, true
+			}
+		}
+		if !stale {
+			got, err = plugin.TaggedRepos(r.Context())
+		}
 		// each one's own picture as the page can show it, kept here as an
 		// installed plugin's is (a data URI isn't sent on to the page)
 		repos := append([]plugin.Tagged(nil), got...)
@@ -636,10 +681,19 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 		for i := range repos {
 			said[i] = repos[i].Icon
 		}
-		for i, ic := range provider.RepoIcons(said, 3*time.Second) {
+		// a list given at once doesn't wait for pictures either: the ask
+		// with wait that follows has them
+		wait := 3 * time.Second
+		if stale {
+			wait = 0
+		}
+		for i, ic := range provider.RepoIcons(said, wait) {
 			repos[i].Icon = ic
 		}
 		out := map[string]any{"repos": repos, "topic": plugin.Topic}
+		if stale {
+			out["stale"] = true
+		}
 		// why the list isn't GitHub's whole answer: the page says so with
 		// Try again, rather than the section reading as there being none
 		if err != nil {
@@ -683,6 +737,20 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 		}
 		writeJSON(rw, map[string]any{"npm": info})
 	})
+	// what each version of the named packages changed, from the plugins
+	// repo's changes.json (plugins#1736); one it doesn't name, or every
+	// one when it can't be read, is left out, never an error
+	mux.HandleFunc("GET /api/plugins/changes", func(rw http.ResponseWriter, r *http.Request) {
+		names := []string{}
+		for _, n := range strings.Split(r.URL.Query().Get("names"), ",") {
+			if n = strings.TrimSpace(n); n != "" && len(names) < 100 {
+				names = append(names, n)
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		writeJSON(rw, map[string]any{"changes": plugin.Changes(ctx, names)})
+	})
 	// the whole market at once, npm's answers and all
 	mux.HandleFunc("GET /api/plugins/market", func(rw http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
@@ -721,11 +789,25 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 		writeJSON(rw, map[string]string{"dir": dir})
 	})
 	// Check for updates: npm asked now for each plugin's newest version,
-	// with the list as it then stands; nothing installed
+	// or one plugin's (spec, its page's Check), with the list as it then
+	// stands; nothing installed
 	mux.HandleFunc("POST /api/plugins/check", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Spec string }
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+			fail(rw, err)
+			return
+		}
+		var only []string
+		if in.Spec != "" {
+			if !slices.ContainsFunc(plugin.Load().Plugins, func(e plugin.Entry) bool { return e.Spec == in.Spec }) {
+				fail(rw, errors.New("no plugin "+in.Spec))
+				return
+			}
+			only = []string{in.Spec}
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 		defer cancel()
-		c := plugin.CheckNow(ctx)
+		c := plugin.CheckNow(ctx, only...)
 		writeJSON(rw, map[string]any{"at": c.At, "plugins": c.Plugins, "state": pluginsState(ctx, w)})
 	})
 	// the 「国内镜像」 switch: what the page downloads (the list, npm's
@@ -756,7 +838,8 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 		}
 		writeJSON(rw, map[string]any{"registry": registryJSON()})
 	})
-	// add, remove, update, turn on or off: each answers with the list
+	// add, remove, update, turn on or off, update by itself or not: each
+	// answers with the list
 	mux.HandleFunc("POST /api/plugins/{op}", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Spec    string
@@ -764,6 +847,8 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 			Options map[string]any
 			// prefer's: the provider id the plugin is to serve
 			Provider string
+			// autoupdate's: "on", "off", or "" for magpie's default
+			Value string
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil && err != io.EOF {
 			fail(rw, err)
@@ -791,6 +876,8 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 			err = plugin.SetOptions(in.Spec, in.Options)
 		case "prefer":
 			err = plugin.Prefer(in.Spec, in.Provider)
+		case "autoupdate":
+			err = plugin.SetAutoUpdate(in.Spec, in.Value)
 		case "leftover":
 			err = dropLeftover(ctx, in.Spec)
 		default:

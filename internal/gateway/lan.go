@@ -517,7 +517,9 @@ func (s *Server) Relisten() error {
 	// where it listens now is what a command in another shell is told
 	defer func() { recordListening(s.ln.Addr()) }()
 	to := listenAddr()
-	if s.ln.Addr().String() == to {
+	// 0.0.0.0 reads back as [::]: by string it was never the same, and
+	// every look closed and opened the socket again
+	if listensAt(s.ln.Addr(), to) {
 		return nil
 	}
 	was := s.ln.Addr().String()
@@ -635,6 +637,13 @@ func lanGuard(next http.Handler) http.Handler {
 		// and no key (imageTokenAsked); the handler judges the token, and
 		// refuses one that opens nothing as a request without a key
 		if remote && imageTokenAsked(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// so does an artifact's page an agent on another computer was
+		// given the address of: its id opens it, read-only, without its
+		// store (artifactPageAsked)
+		if remote && artifactPageAsked(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -813,7 +822,7 @@ func identifyCaller(w http.ResponseWriter, r *http.Request) (*http.Request, bool
 		// on every route, from this computer too: a sandbox's agent on
 		// loopback holding a key that has run out is not let on as one
 		// with no key, which would hand it everything its key held it from
-		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, r.RemoteAddr, refused.Why)
+		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, PeerText(r), refused.Why)
 		writeError(w, provider.Chat, http.StatusUnauthorized, refused.Why)
 		return r, false
 	}
@@ -827,7 +836,7 @@ func identifyCaller(w http.ResponseWriter, r *http.Request) (*http.Request, bool
 			return r, false
 		}
 		msg := refusedKey(callerKey(r))
-		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, r.RemoteAddr, msg)
+		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, PeerText(r), msg)
 		writeError(w, provider.Chat, http.StatusUnauthorized, msg)
 		return r, false
 	}
@@ -873,7 +882,7 @@ func appendUsage(r *http.Request, rec usage.Record) {
 	who := access.Caller(r.Context())
 	rec.CallerKeyID, rec.CallerKeyName, rec.CallerIssuerID = who.KeyID, who.KeyName, who.IssuerID()
 	rec.Local = local(r)
-	rec.ClientIP = clientIP(r)
+	rec.ClientIP, rec.ClientFwd = clientIP(r), clientFwd(r)
 	if r.Context().Value(observedKey{}) != nil {
 		rec.Watched = true
 	}
@@ -883,6 +892,8 @@ func appendUsage(r *http.Request, rec usage.Record) {
 	}
 	// a relay check reads its calls' rows (relay_check.go)
 	tapUsage(r, rec)
+	// the session's round average on the Sessions page (session_speed.go)
+	sessionPace(r, rec)
 	budget.Append(rec)
 }
 

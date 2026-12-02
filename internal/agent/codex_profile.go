@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,10 +22,10 @@ import (
 // magpie.config.toml alone: model_provider, model, effort, the catalog and
 // its own [model_providers.magpie]. config.toml, its top-level
 // model_provider, model and openai_base_url are never touched. Disconnect
-// deletes those files only when no local catalog customization remains.
-// It is chosen by the Codex agent's
-// "applies to" field, which changes only while Codex is not connected, so
-// the two wirings never meet in one config.
+// keeps existing local catalogs and their path. It is chosen by the Codex agent's
+// "applies to" field. Picked while Codex is connected, magpie comes out of
+// the wiring it is on before it goes into the other, so the two never meet
+// in one config.
 
 // codexScopeKey is where the choice is kept: "profile" or nothing.
 const codexScopeKey = "codex.scope"
@@ -91,25 +92,36 @@ func codexKeptToken(path, table, tok string) string {
 // codexProfileOnly: this Codex is wired by its profile alone.
 func codexProfileOnly(at place) bool { return stashLoad()[at.key(codexScopeKey)] == "profile" }
 
-// codexScopeField is the "applies to" choice. It changes only while Codex
-// is not connected: switching under a live wiring would leave the other one
-// behind in config.toml.
-func codexScopeField(at place, connected func() bool) Field {
+// codexScopeField is the "applies to" choice of the Codex agent self
+// gives. Set says which wiring the next connect takes, and refuses while
+// Codex is connected (connected), where switching under a live wiring
+// would leave the other one behind in config.toml. A pick (Rewire) on a
+// Codex connected through either wiring moves it to the other: refused,
+// the choice was offered only while Codex was connected, in the window,
+// and couldn't be made at all there (wendy94ji1 on X).
+func codexScopeField(at place, self func() *Agent, connected func() bool) Field {
+	set := func(v string) error {
+		if v != "" && v != "profile" {
+			return fmt.Errorf("applies to is all of Codex or the profile alone, not %q", v)
+		}
+		if v == stashLoad()[at.key(codexScopeKey)] {
+			return nil
+		}
+		if connected() {
+			return fmt.Errorf("disconnect Codex from magpie first, then change what it applies to")
+		}
+		stash(map[string]string{at.key(codexScopeKey): v})
+		return nil
+	}
 	return Field{
 		Key: "scope", Label: "applies to", Quiet: true,
 		Get: func() string { return stashLoad()[at.key(codexScopeKey)] },
-		Set: func(v string) error {
-			if v != "" && v != "profile" {
-				return fmt.Errorf("applies to is all of Codex or the profile alone, not %q", v)
+		Set: set,
+		Rewire: func(v string) error {
+			if a := self(); (v == "" || v == "profile") && v != stashLoad()[at.key(codexScopeKey)] && a.Wired() {
+				return codexRescope(at, a, v)
 			}
-			if v == stashLoad()[at.key(codexScopeKey)] {
-				return nil
-			}
-			if connected() {
-				return fmt.Errorf("disconnect Codex from magpie first, then change what it applies to")
-			}
-			stash(map[string]string{at.key(codexScopeKey): v})
-			return nil
+			return set(v)
 		},
 		Options: func(map[string]string) []Option {
 			return []Option{
@@ -118,6 +130,65 @@ func codexScopeField(at place, connected func() bool) Field {
 			}
 		},
 	}
+}
+
+// codexRescope moves Codex, connected through a, onto the wiring scope
+// names: magpie comes out of the one it is on as Disconnect takes it out,
+// what the user had there put back (config.toml's own provider and model,
+// or magpie.config.toml gone), then goes into the other on the model and
+// effort Codex was on. One that can't be connected there is connected
+// again as it was.
+func codexRescope(at place, a *Agent, scope string) error {
+	was, old := a.Values(), stashLoad()[at.key(codexScopeKey)]
+	target := filepath.Join(at.codexHome(), "config.toml")
+	if scope == "profile" {
+		target = filepath.Join(at.codexHome(), codexProfileFile)
+	}
+	for _, file := range []string{a.Path, target} {
+		if _, err := edit.TOMLTables(file); err != nil {
+			return err
+		}
+	}
+	ref, _ := edit.GetTOMLTop(a.Path, "model_catalog_json")
+	targetRef, _ := edit.GetTOMLTop(target, "model_catalog_json")
+	return edit.Atomically(func() error {
+		if err := a.Disconnect(); err != nil {
+			return err
+		}
+		stash(map[string]string{at.key(codexScopeKey): scope})
+		err := func() error {
+			// Both configs resolve relative catalog paths from the same
+			// Codex home. A target's own choice wins; a fresh target keeps
+			// the source's local catalog instead of creating a new default.
+			if targetRef == "" && ref != "" {
+				if err := edit.SetTOMLTop(target, edit.KV{Path: "model_catalog_json", Value: ref}); err != nil {
+					return err
+				}
+			}
+			return codexConnectOn(codexIn(at), was)
+		}()
+		if err != nil {
+			stash(map[string]string{at.key(codexScopeKey): old})
+			return errors.Join(err, codexConnectOn(codexIn(at), was))
+		}
+		return nil
+	}, a.Path, target)
+}
+
+// codexConnectOn connects b on the model and effort was had, when the
+// model is one of magpie's, else as Connect picks.
+func codexConnectOn(b *Agent, was map[string]string) error {
+	if f := b.Field("model"); f != nil && was["model"] != "" && magpieValue(b, *f, was["model"], was) {
+		if err := b.Pick("model", was["model"]); err != nil {
+			return err
+		}
+	} else if err := b.Connect(); err != nil {
+		return err
+	}
+	if e := was["effort"]; e != "" && b.Values()["effort"] != e {
+		return b.Apply("effort", e)
+	}
+	return nil
 }
 
 // codexProfileIn is Codex wired by its profile alone.
@@ -140,6 +211,9 @@ func codexProfileIn(at place) *Agent {
 		file, err := listPath()
 		if err != nil {
 			return err
+		}
+		if at.gen {
+			return edit.WriteAtomic(file, list())
 		}
 		return writeCodexCatalog(file, func() ([]byte, error) { return list(), nil }, true, get("model_reasoning_effort"))
 	}
@@ -195,8 +269,9 @@ func codexProfileIn(at place) *Agent {
 		dropList()
 		return nil
 	}
-	return atomic(&Agent{
+	a := atomic(&Agent{
 		ID: "codex", Name: "Codex", Icon: "codex-color", Bin: "codex", Dir: dir, Path: path, signIn: "auth.json",
+		synced: codexSynced, syncedKeys: codexSyncedKeys,
 		UA:     []string{"codex", "acp-extension-codex"},
 		Unwire: drop,
 		Routed: wired,
@@ -270,9 +345,10 @@ func codexProfileIn(at place) *Agent {
 				},
 				Options: func(cur map[string]string) []Option { return codexEfforts(magpieModels("codex"), cur["model"]) },
 			},
-			codexScopeField(at, wired),
 		},
 	}, path)
+	a.Fields = append(a.Fields, codexScopeField(at, func() *Agent { return a }, wired))
+	return a
 }
 
 var noticeCodexProfile = newNotice("Start Codex with codex -p magpie; plain codex keeps its own provider.")

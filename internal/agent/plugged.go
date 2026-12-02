@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 
+	toml "github.com/pelletier/go-toml/v2"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/jsonc"
 	"github.com/yetone/magpie/internal/agentplug"
@@ -39,7 +40,7 @@ func init() {
 		list, _ := agentplug.List()
 		out := make([]usage.Known, 0, len(list))
 		for _, p := range list {
-			out = append(out, usage.Known{ID: p.Desc.ID, Names: []string{p.Desc.ID}, UA: p.Desc.UA})
+			out = append(out, usage.Known{ID: p.Desc.ID, Name: p.Desc.Name, Names: []string{p.Desc.ID}, UA: p.Desc.UA})
 		}
 		return out
 	}
@@ -158,6 +159,8 @@ func (f pluggedFile) get(key string) (string, bool) {
 		return edit.GetJSON(f.path, key)
 	case "yaml":
 		return edit.GetYAML(f.path, key)
+	case "toml":
+		return edit.GetTOML(f.path, key)
 	}
 	return edit.GetEnvFile(f.path, key)
 }
@@ -174,6 +177,12 @@ func (f pluggedFile) raw(key string) (string, bool) {
 		return r.Raw, r.Exists()
 	case "yaml":
 		return edit.GetYAMLText(f.path, key)
+	case "toml":
+		t, ok := edit.GetTOMLText(f.path, key)
+		if t.Table {
+			return tomlTableHad + t.Text, ok
+		}
+		return t.Text, ok
 	}
 	return edit.GetEnvFile(f.path, key)
 }
@@ -185,9 +194,18 @@ func (f pluggedFile) back(v string) any {
 		return json.RawMessage(v)
 	case "yaml":
 		return edit.YAMLText(v)
+	case "toml":
+		if body, ok := strings.CutPrefix(v, tomlTableHad); ok {
+			return edit.TOMLText{Text: body, Table: true}
+		}
+		return edit.TOMLText{Text: v}
 	}
 	return v
 }
+
+// tomlTableHad starts what a TOML file's stash holds of a key that was a
+// table there ([key], its lines as written), apart from a value as written.
+const tomlTableHad = "\x01table\n"
 
 func (f pluggedFile) set(kvs []edit.KV) error {
 	if len(kvs) == 0 {
@@ -198,6 +216,8 @@ func (f pluggedFile) set(kvs []edit.KV) error {
 		return edit.SetJSON(f.path, kvs...)
 	case "yaml":
 		return edit.SetYAML(f.path, kvs...)
+	case "toml":
+		return edit.SetTOML(f.path, kvs...)
 	}
 	for i, kv := range kvs {
 		switch v := kv.Value.(type) {
@@ -221,6 +241,8 @@ func (f pluggedFile) del(keys []string) error {
 		return edit.DelJSON(f.path, keys...)
 	case "yaml":
 		return edit.DelYAML(f.path, keys...)
+	case "toml":
+		return edit.DelTOML(f.path, keys...)
 	}
 	return edit.DelEnvFile(f.path, keys...)
 }
@@ -387,8 +409,13 @@ func plugged(at place, p *agentplug.Agent) *Agent {
 		return st, ok && f.wired(id, st)
 	}
 	// restore puts back what the user had; magpie's own file (with a
-	// base) goes as a whole
+	// base) goes as a whole. The user's settings stay (keep).
+	var restoreKeys func(pluggedStash) error
+	var keep settingsKept
 	restore := func(st pluggedStash) error {
+		return keep.through(true, func() error { return restoreKeys(st) })
+	}
+	restoreKeys = func(st pluggedStash) error {
 		if err := f.restore(key, st); err != nil || bf == nil {
 			return err
 		}
@@ -412,6 +439,7 @@ func plugged(at place, p *agentplug.Agent) *Agent {
 		sf = &pluggedFile{ppath(d.Startup.Config), d.Startup.Format}
 		skey = "plugin:" + id + ":" + sf.path
 	}
+	keep = pluggedSettings(d, f, bf, sf)
 	// startSaved is what magpie keeps of the startup file
 	startSaved := func() (pluggedStash, bool) {
 		var st pluggedStash
@@ -472,14 +500,20 @@ func plugged(at place, p *agentplug.Agent) *Agent {
 			return nil
 		}
 		if st, ok := startOn(); ok {
-			return sf.restore(skey, st)
+			return keep.through(true, func() error { return sf.restore(skey, st) })
 		}
 		forget(skey)
 		return nil
 	}
 	// wire writes ref and connect's keys, stashing what each key had; a
-	// connect-only agent's ref is ""
+	// connect-only agent's ref is "". The user's settings stay as they
+	// are: connect's value for one is never written, and one in an object
+	// connect writes whole is put back in it.
+	var wireKeys func(ref string) error
 	wire := func(ref string) error {
+		return keep.through(false, func() error { return wireKeys(ref) })
+	}
+	wireKeys = func(ref string) error {
 		var model map[string]any
 		var models []map[string]any
 		for _, m := range sharedModels(id) {
@@ -525,7 +559,12 @@ func plugged(at place, p *agentplug.Agent) *Agent {
 		if err != nil {
 			return fmt.Errorf("%s: %w", plugin.Name(p.Spec), err)
 		}
-		kvs := merged(out, d.Merge)
+		for k := range out {
+			if keep.mine(f, k) {
+				delete(out, k)
+			}
+		}
+		kvs := slices.DeleteFunc(merged(out, d.Merge), func(kv edit.KV) bool { return keep.mine(f, kv.Path) })
 		if only {
 			// nothing written would read as connected all the same; a key
 			// connect returned under merge is written too (kvs)
@@ -812,20 +851,203 @@ func plugged(at place, p *agentplug.Agent) *Agent {
 	if d.Effort {
 		a.Fields = append(a.Fields, effortField(id, func() bool { return !at.cold && strings.HasPrefix(get(), magpieID+"/") }))
 	}
+	if movesTo("agy", p) {
+		// the built-in's subagent model, which is magpie's setting and
+		// the gateway's pick, not the plugin's: its agy names its own
+		// Gemini models for subagents and swarm workers as the built-in's
+		a.Fields = append(a.Fields, agySubagentField(func() bool { return !at.cold && strings.HasPrefix(get(), magpieID+"/") }))
+		// the plugin's agy reads the Antigravity app's gateway as the
+		// built-in's does
+		a.ThroughApp = agyThroughApp(at)
+	}
+	a.Fields = append(a.Fields, keep.fields(a.Fields)...)
 	return atomic(a, paths...)
 }
 
-// parsed is f as a hook is given it: its JSON parsed, {} for none or
-// another format.
+// settingsKept are a plugin agent's own settings (agentplug.Setting),
+// each with its file.
+type settingsKept []settingKept
+
+type settingKept struct {
+	s *agentplug.Setting
+	f pluggedFile
+}
+
+// pluggedSettings are d's settings, each in its file: config (f), base
+// (bf) or startup's (sf), as agentplug.Desc.check matched it.
+func pluggedSettings(d agentplug.Desc, f pluggedFile, bf, sf *pluggedFile) settingsKept {
+	var out settingsKept
+	for i := range d.Settings {
+		s := &d.Settings[i]
+		in := f
+		switch {
+		case bf != nil && s.File == d.Base:
+			in = *bf
+		case sf != nil && s.File == strings.TrimSpace(d.Startup.Config):
+			in = *sf
+		}
+		out = append(out, settingKept{s, in})
+	}
+	return out
+}
+
+// mine says key in file is a setting's, or under one: the user's to
+// write, never connect's.
+func (k settingsKept) mine(file pluggedFile, key string) bool {
+	for _, s := range k {
+		if s.f.path == file.path && (key == s.s.Path || strings.HasPrefix(key, s.s.Path+".")) {
+			return true
+		}
+	}
+	return false
+}
+
+// through runs do, which writes magpie's keys, and puts each setting the
+// user had back as it was where do changed it (an object of magpie's
+// written whole over it, or the user's put back from before magpie). In
+// restoring, one whose object do took out goes with it: it was in what
+// magpie made, which is gone.
+func (k settingsKept) through(restoring bool, do func() error) error {
+	type had struct {
+		settingKept
+		v string
+	}
+	var was []had
+	for _, s := range k {
+		if v, ok := s.f.raw(s.s.Path); ok {
+			was = append(was, had{s, v})
+		}
+	}
+	if err := do(); err != nil {
+		return err
+	}
+	for _, h := range was {
+		if v, ok := h.f.raw(h.s.Path); ok && v == h.v {
+			continue
+		}
+		if restoring && !h.f.has(parentPath(h.s.Path)) {
+			continue
+		}
+		if err := h.f.set([]edit.KV{{Path: h.s.Path, Value: h.f.back(h.v)}}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// fields are the settings as the agent's Own fields, those whose key one
+// of magpie's (has) takes left out.
+func (k settingsKept) fields(has []Field) []Field {
+	var out []Field
+	for _, s := range k {
+		if slices.ContainsFunc(has, func(f Field) bool { return f.Key == s.s.Key }) {
+			continue
+		}
+		out = append(out, s.field())
+	}
+	return out
+}
+
+// field is the setting as an Own field: it reads "" where the file has
+// no value or can't be read, which shows the default and writes nothing;
+// set, it writes the value the type says ("" takes it out).
+func (s settingKept) field() Field {
+	st, f := s.s, s.f
+	return Field{
+		Key: st.Key, Label: st.Label, Quiet: true, Own: true, Setting: st,
+		Get: func() string {
+			// gjson reads on into a file cut short; one that doesn't
+			// parse is unknown, never its first half's value
+			if f.format == "json" {
+				if b, err := edit.Read(f.path); err != nil || len(b) > 0 && !json.Valid(jsonc.ToJSON(b)) {
+					return ""
+				}
+			}
+			v, _ := f.get(st.Path)
+			return v
+		},
+		Set: func(v string) error {
+			v = strings.TrimSpace(v)
+			if v == "" {
+				return f.del([]string{st.Path})
+			}
+			var val any = v
+			switch st.Type {
+			case "toggle":
+				if v != "true" && v != "false" {
+					return fmt.Errorf("%s: true or false, not %q", st.Label, v)
+				}
+				val = v == "true"
+			case "choice":
+				if !slices.ContainsFunc(st.Options, func(o agentplug.SettingOption) bool { return o.Value == v }) {
+					var vals []string
+					for _, o := range st.Options {
+						vals = append(vals, o.Value)
+					}
+					return fmt.Errorf("%s: one of %s, not %q", st.Label, strings.Join(vals, ", "), v)
+				}
+			default:
+				if strings.ContainsAny(v, "\r\n") || len(v) > 4096 {
+					return fmt.Errorf("%s: one line of text", st.Label)
+				}
+			}
+			return f.set([]edit.KV{{Path: st.Path, Value: val}})
+		},
+		Options: func(map[string]string) []Option {
+			switch st.Type {
+			case "toggle":
+				return []Option{{Value: "true", Label: "on"}, {Value: "false", Label: "off"}}
+			case "choice":
+				out := make([]Option, 0, len(st.Options))
+				for _, o := range st.Options {
+					out = append(out, Option{Value: o.Value, Label: o.Label})
+				}
+				return out
+			}
+			return []Option{}
+		},
+	}
+}
+
+// parentPath is the key path of what path is in, "" for the file's top:
+// a dot a gjson path escapes (\.) is in a key, not between two.
+func parentPath(path string) string {
+	for i := len(path) - 1; i > 0; i-- {
+		if path[i] == '.' && path[i-1] != '\\' {
+			return path[:i]
+		}
+	}
+	return ""
+}
+
+// has says f has the object at key path, "" being the file itself.
+func (f pluggedFile) has(path string) bool {
+	if path == "" {
+		_, err := os.Stat(f.path)
+		return err == nil
+	}
+	_, ok := f.raw(path)
+	return ok
+}
+
+// parsed is f as a hook is given it: its JSON or TOML parsed, {} for
+// none, one that doesn't parse, or another format.
 func (f pluggedFile) parsed() any {
 	var cfg any = map[string]any{}
-	if f.format == "json" {
-		if b, err := edit.Read(f.path); err == nil && len(b) > 0 {
-			var v map[string]any
-			if json.Unmarshal(jsonc.ToJSON(b), &v) == nil && v != nil {
-				cfg = v
-			}
+	if f.format != "json" && f.format != "toml" {
+		return cfg
+	}
+	b, err := edit.Read(f.path)
+	if err != nil || len(b) == 0 {
+		return cfg
+	}
+	var v map[string]any
+	if f.format == "toml" {
+		if toml.Unmarshal(b, &v) == nil && v != nil {
+			cfg = v
 		}
+	} else if json.Unmarshal(jsonc.ToJSON(b), &v) == nil && v != nil {
+		cfg = v
 	}
 	return cfg
 }

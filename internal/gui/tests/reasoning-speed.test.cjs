@@ -9,6 +9,8 @@
 // tell the least its answer wrote at (zzzkl3994 on Discord); one that didn't reason is timed as before. The Routing page's rows,
 // a session's average and the Usage page's rows and their tooltip all say
 // it, in English, Chinese, Japanese and German; no backend, the API is faked.
+// A reply that wrote an answer still counts that answer over the request's
+// whole time: the Codex turn's 630 answer tokens over 21.114 s is 30 tok/s.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -29,10 +31,12 @@ const timing = [
   [1500, 1400, 0, 15000, 1000, 0],      // paced visible reasoning: 107 tok/s
   [1500, 1400, 0, 9000, 8000, 0],       // a late summary stays untimed, ≥100 on both pages
   [120, 0, 0, 9000, 1000, 0],           // mixed redacted thinking without a reasoning count
+  [1239, 609, 0, 21114, 2720, 19484],   // preamble, reasoning seen at 3.2 s, a shell call: 1239 in 18.4 s, 67 tok/s
 ];
 const routes = timing.map(([out, reasoning, usageReasoning, ms, ttft, firstText], i) => ({
   ...(i === 4 ? { firstReasoning: 1000, flow: 12000 } : {}),
   ...(i === 6 ? { reasoningHidden: true, flow: 7000 } : {}),
+  ...(i === 7 ? { firstReasoning: 3166, reasoningHidden: true } : {}),
   id: 100 - i, seq: 100 - i, time: at(i), agent: "codex", session: "think-chat", model: "codex/gpt-6.1-sol", provider: "codex",
   order: [seat], tries: [{ id: seat.id, model: seat.model, start: at(i), done: true, status: 200, ms, ttft, firstText }],
   done: true, status: 200, ms, ttft, firstText, tokens: out + 9000, out, ...(reasoning ? { reasoning } : {}),
@@ -41,13 +45,14 @@ const routes = timing.map(([out, reasoning, usageReasoning, ms, ttft, firstText]
 const rows = timing.map(([out, reasoning, usageReasoning, ms, ttft, firstText], i) => ({
   ...(i === 4 ? { first_reasoning_ms: 1000, flow_ms: 12000 } : {}),
  ...(i === 6 ? { reasoning_hidden: true, flow_ms: 7000 } : {}),
+  ...(i === 7 ? { first_reasoning_ms: 3166, reasoning_hidden: true } : {}),
   route_id: 100 - i, t: at(i), agent: "codex", agentName: "Codex", icon: "codex-color", provider: "codex", providerName: "Codex",
   host: "test@example.com", req: "codex/gpt-6.1-sol", model: "gpt-6.1-sol", served: "gpt-6.1-sol", in: 9000, out,
   ...(reasoning || usageReasoning ? { reasoning: reasoning || usageReasoning } : {}), ms, ttft_ms: ttft, ...(firstText ? { first_text_ms: firstText } : {}),
   status: 200, ep: "/backend-api/codex/responses", cost: 0.01, priced: true,
 }));
-// what the server sums: 1000 answer tokens plus 1500 visible output tokens in 23.5 s
-const M = { id: "gpt-6.1-sol", calls: 7, input: 63000, output: 8620, cache_read: 0, cache_write: 0, cost: 0.04, timed: 4, ttft_ms: 30000, decode_ms: 46500, decode_out: 2500 };
+// what the server sums: the counted answers over each request's whole time
+const M = { id: "gpt-6.1-sol", calls: 8, input: 72000, output: 9859, cache_read: 0, cache_write: 0, cost: 0.05, timed: 5, ttft_ms: 25720, decode_ms: 67614, decode_out: 3130 };
 
 function serve(lang) {
   const state = { agents: [{ id: "codex", name: "Codex", path: "/t/c.toml", icon: "codex-color", fields: [] }], profiles: [], settings: { lang, theme: "light" } };
@@ -112,6 +117,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await speedOf(4), w.s(100), "visible reasoning over the whole request");
       assert.equal(await speedOf(5), "≥" + w.s(11), "a late hidden summary tells the least, as the Usage row");
  assert.equal(await speedOf(6), "", "redacted reasoning stays untimed without a count");
+      assert.equal(await speedOf(7), w.s(30), "the Codex turn's answer over the whole request, not its call's 386");
       assert.match(await reqs.nth(0).locator(".speed").getAttribute("title"), w.rule);
       await reqs.nth(0).click();
       await page.waitForTimeout(200);
@@ -121,7 +127,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const group = page.locator("button.rt-session").first();
       await group.waitFor();
       // Hidden reasoning is excluded; visible reasoning adds its own decode window.
-      assert.equal((await group.locator(".speed .v").textContent()).trim(), w.s(54));
+      assert.equal((await group.locator(".speed .v").textContent()).trim(), w.s(46));
       assert.match(await group.locator(".speed").getAttribute("title"), w.rule);
 
       // the Usage page's requests: each row, its tooltip, and the period's
@@ -144,8 +150,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal((await cell(4).textContent()).trim(), w.s(100));
       assert.equal((await cell(5).textContent()).trim(), "≥" + w.s(11));
  assert.equal((await cell(6).textContent()).trim(), "—");
+      assert.equal((await cell(7).textContent()).trim(), w.s(30));
       const kpi = page.locator("#ledKpi .blk").nth(4);
-      assert.equal((await kpi.locator(".v").textContent()).trim(), w.s(54));
+      assert.equal((await kpi.locator(".v").textContent()).trim(), w.s(46));
       assert.match(await kpi.getAttribute("title") || await kpi.locator("[title]").first().getAttribute("title"), w.rule);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "no sideways scroll");
       assert.deepEqual(errors, []);

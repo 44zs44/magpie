@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ const pluginUsage = `usage: magpie plugin [list] [--json]
        magpie plugin rm <name>                     remove one
        magpie plugin update                        install the newest version of each
        magpie plugin on|off <name>                 turn one on or off
+       magpie plugin autoupdate <name> [on|off|default] show or set whether magpie updates it by itself (default: the magpie community's do, anyone else's wait for you)
        magpie plugin options <name> [<json> | off] show or set what a plugin is handed: the switches it declares for its provider (as its editor's Plugin options), else a middleware's ctx.options
        magpie plugin use <name> <provider>         have this plugin serve a provider another plugin signs in to as well
        magpie plugin login <provider> [<method>]   sign in to a provider a plugin adds
@@ -112,6 +114,11 @@ func pluginCmd(args []string) error {
 			}
 		}
 		return nil
+	case "autoupdate", "auto-update":
+		if len(rest) < 1 || len(rest) > 2 {
+			return errors.New(pluginUsage)
+		}
+		return pluginAutoUpdate(rest[0], rest[1:])
 	case "options", "config":
 		if len(rest) < 1 || len(rest) > 2 {
 			return errors.New(pluginUsage)
@@ -134,6 +141,12 @@ func pluginCmd(args []string) error {
 		method := ""
 		if len(rest) == 2 {
 			method = rest[1]
+		}
+		// agy-cli's risk, as `accounts add` says it (WdBlink_ on X)
+		if pp, err := pluginProvider(ctx, rest[0]); err == nil {
+			if err := askRisk(pp.ID); err != nil {
+				return err
+			}
 		}
 		return pluginLogin(ctx, rest[0], method)
 	case "logout", "signout":
@@ -215,13 +228,20 @@ func listPlugins(ctx context.Context, asJSON bool) error {
 		fmt.Println("No plugins. Add one: magpie plugin add <npm package | git repo | path>")
 		return nil
 	}
-	loaded, lerr := plugin.Plugins(ctx)
+	var loaded []plugin.Loaded
+	var ps []plugin.Provider
+	var lerr, perr error
+	if slices.ContainsFunc(l.Plugins, func(e plugin.Entry) bool {
+		return !e.Off && !plugin.InMagpieOnly(plugin.Target(e.Spec))
+	}) {
+		loaded, lerr = plugin.Plugins(ctx)
+		ps, perr = plugin.Providers(ctx)
+	}
 	errs := map[string]string{}
 	for _, p := range loaded {
 		errs[p.Spec] = p.Error
 	}
 	clashes := plugin.Clashes(loaded)
-	ps, perr := plugin.Providers(ctx)
 	mws := middleware.States()
 	var pts []plugin.PluginTools
 	for _, p := range loaded {
@@ -280,6 +300,9 @@ func listPlugins(ctx context.Context, asJSON bool) error {
 				fmt.Printf("  %s  %s\n", muted.Render("panels"), panelsLine(w))
 			}
 		}
+		if p, _ := plugin.PrivacyModels(plugin.Target(e.Spec)); p != nil {
+			fmt.Println("  " + muted.Render("local privacy models"))
+		}
 		for _, p := range ps {
 			if p.Spec != e.Spec {
 				continue
@@ -323,6 +346,7 @@ func listPlugins(ctx context.Context, asJSON bool) error {
 // @magpie-community/middleware-think-tags), stands for; a name a plugin
 // has itself, or one no plugin has, is kept as it is.
 func installedName(name string) string {
+	name = plugin.WithoutUser(name) // as plugins.json keeps it (#8194)
 	ps := plugin.Load().Plugins
 	for _, x := range ps {
 		if plugin.Name(x.Spec) == name || x.Spec == name {
@@ -338,6 +362,7 @@ func installedName(name string) string {
 }
 
 func pluginOptions(ctx context.Context, name string, set []string) error {
+	name = plugin.WithoutUser(name)
 	var e *plugin.Entry
 	ps := plugin.Load().Plugins
 	// the one added as name exactly, else the one of that package
@@ -445,7 +470,10 @@ func pluginOptions(ctx context.Context, name string, set []string) error {
 		if err != nil {
 			return err
 		}
-		// best effort: a host that misses it reads them when it next starts
+		// a host this command started (to list the switches) is handed them
+		// here; a running magpie's host is handed them by that magpie once
+		// it sees settings.json written (plugin.KeepNoticing,
+		// plugins#1402), and a host started later reads them at its init
 		if plugin.Running() {
 			c, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_ = plugin.SetProviderOptions(c)
@@ -509,6 +537,9 @@ type declaredSwitch struct {
 // from the plugin host when none were listed for it yet (a plugin just
 // added from the command line). A host that can't be asked is none known.
 func declaredSwitches(ctx context.Context, spec string, ask bool) []declaredSwitch {
+	if plugin.InMagpieOnly(plugin.Target(spec)) {
+		return nil
+	}
 	of := func(ps []plugin.Provider) (out []declaredSwitch, listed bool) {
 		for _, p := range ps {
 			if p.Spec != spec {
@@ -822,13 +853,28 @@ func toolsLine(names map[string]string) string {
 }
 
 // pageLine is a plugin's page: its title, the built-in page it takes the
-// place of, and what it may read of magpie's.
+// place of, what it may read of magpie's, and the hooks or local service
+// its package runs, which can read local files whatever the page's reads.
 func pageLine(w *plugin.WindowSpec, pg *plugin.PageSpec) string {
 	s := pg.Title
 	if pg.Replaces != "" {
 		s += " " + muted.Render("in place of "+pg.Replaces)
 	}
-	return s + " " + muted.Render("("+readsText(w.Reads)+")")
+	local := ""
+	switch {
+	case w.Hooks && pg.Service != nil:
+		local = "runs hooks and a local service that can read local files, including your agents' sessions"
+	case w.Hooks:
+		local = "runs hooks that can read local files, including your agents' sessions"
+	case pg.Service != nil:
+		local = "runs a local service that can read local files, including your agents' sessions"
+	}
+	if local == "" {
+		local = readsText(w.Reads)
+	} else if len(w.Reads) > 0 {
+		local = readsText(w.Reads) + "; " + local
+	}
+	return s + " " + muted.Render("("+local+")")
 }
 
 // panelsLine is the panels a plugin adds to magpie's own pages: the page
@@ -887,4 +933,40 @@ func registryFrom(r plugin.RegistryInUse) string {
 		return "the 国内镜像 switch on the Plugins page"
 	}
 	return "npm's own"
+}
+
+// pluginAutoUpdate shows whether magpie updates the plugin named by
+// itself, or keeps the user's choice: on, off, or default for magpie's.
+func pluginAutoUpdate(name string, set []string) error {
+	name = installedName(name)
+	if len(set) == 1 {
+		v := strings.ToLower(set[0])
+		if v == "default" {
+			v = ""
+		}
+		if err := plugin.SetAutoUpdate(name, v); err != nil {
+			return err
+		}
+	}
+	l := plugin.Load()
+	i := slices.IndexFunc(l.Plugins, func(e plugin.Entry) bool { return e.Spec == name || plugin.Name(e.Spec) == name })
+	if i < 0 {
+		return fmt.Errorf("no plugin %q", name)
+	}
+	e := l.Plugins[i]
+	state, how := "off", "you update it"
+	if plugin.AutoUpdates(e) {
+		state, how = "on", "magpie updates it by itself within the hour"
+	}
+	if e.AutoUpdate == "" {
+		how += ", magpie's default"
+	}
+	if len(set) == 1 {
+		fmt.Print(green.Render("✓"), " ")
+	}
+	fmt.Printf("%s automatic updates: %s (%s)\n", e.Spec, state, how)
+	if state == "off" && len(provider.MovedOnto(plugin.Name(e.Spec))) > 0 {
+		fmt.Println(faint.Render("  a subscription moved onto it still gets the version it needs"))
+	}
+	return nil
 }

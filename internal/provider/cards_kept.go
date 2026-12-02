@@ -34,7 +34,7 @@ func accountCard(agent string) cardFace {
 	case "claude":
 		return cardFace{"Claude Code", "claude-color"}
 	case "codex":
-		return cardFace{"Codex", "codex-color"}
+		return cardFace{"ChatGPT", "codex-color"}
 	case "copilot":
 		return cardFace{"Copilot", "githubcopilot"}
 	case QoderCNID:
@@ -165,7 +165,12 @@ func withAccountReadings(cards []SubscriptionQuota) []SubscriptionQuota {
 // are kept apart from the readings (claudeUsage), and telling them drops
 // the account's reading (StaleAllowance), so a magpie only requests reach
 // (`magpie serve` for a Remote magpie) had a card for nobody (#2206,
-// SuInk). A reading started after it stands, as it is newer.
+// SuInk). A reading started after it stands, as it is newer, unless it
+// failed: a card that stands in for a failed read (AsOf, Error) is the
+// snapshot from before, and what was heard since it was made, while it
+// stands (claudeHeardStands), is newer than that (mayne_wong on X: a
+// setup-token account, which /usage never reads, showed a two-day-old
+// snapshot after every refresh while Routing showed its last reply's).
 func withHeardClaude(q SubscriptionQuota, l Login) SubscriptionQuota {
 	if l.Agent != "claude" {
 		return q
@@ -173,12 +178,36 @@ func withHeardClaude(q SubscriptionQuota, l Login) SubscriptionQuota {
 	claudeUsage.Lock()
 	e, ok := claudeUsage.m[strings.ToLower(l.User)]
 	claudeUsage.Unlock()
-	if !ok || e.heardSeq <= q.readSeq || len(e.ws) == 0 {
+	if !ok || len(e.ws) == 0 {
+		return q
+	}
+	now := time.Now()
+	failed := q.Error != "" || q.AsOf != nil
+	switch {
+	case e.heardSeq > q.readSeq && e.heardSeq != 0:
+	case failed && claudeHeardStands(e, l.User, now) && (q.AsOf == nil || e.heard.After(*q.AsOf)) &&
+		!claudeDenied(q.Error) && !claudeDenied(q.ReadError):
+	default:
 		return q
 	}
 	at := e.heard
-	q.Windows, q.ReadAt, q.AsOf, q.Error, q.readSeq = e.windows(time.Now()), &at, nil, "", e.heardSeq
+	q.Windows, q.ReadAt, q.AsOf, q.Error, q.ReadError, q.ReadDeferred = e.windows(now), &at, nil, "", "", false
+	q.readSeq = max(q.readSeq, e.heardSeq)
 	return q
+}
+
+// withHeardClaudeCards is cards with each Claude account's card as
+// withHeardClaude has it: the Usage page's, kept from the read before
+// (SubscriptionUsage holds them a minute, or till asked), showed a
+// snapshot from before while Routing, which reads what was heard, showed
+// the account's last reply (mayne_wong on X).
+func withHeardClaudeCards(cards []SubscriptionQuota) []SubscriptionQuota {
+	for i, q := range cards {
+		if q.Provider == "claude" && q.From == "" && q.User != "" {
+			cards[i] = withHeardClaude(q, Login{Agent: "claude", User: q.User})
+		}
+	}
+	return cards
 }
 
 // lastReading is the reading kept on disk under key (keepLast), with its
@@ -349,4 +378,37 @@ type keyReading struct {
 	split   []BalancePart
 	at      time.Time
 	seq     uint64 // quotaReading's, begun as it was asked
+}
+
+// PeerCards are the cards another magpie is told to weigh
+// (/v1/magpie/quotas/cards): CachedCards without the accounts here the
+// user left off (cardsToldPeers).
+func PeerCards(now time.Time) []SubscriptionQuota { return cardsToldPeers(CachedCards(now)) }
+
+// cardsToldPeers is cards without the accounts here the user left off. Routing
+// here never picks such an account, and a peer's RemoteSeat picks the
+// card with the most left, so its card would draw traffic to it (#8353).
+// A login merged under one user counts as on when any of them is; a card
+// with no login here (a key's, or one a chained magpie told) stays. The
+// Usage page and the status line keep every card.
+func cardsToldPeers(cards []SubscriptionQuota) []SubscriptionQuota {
+	ls := cardLogins()
+	if len(ls) == 0 {
+		return cards
+	}
+	on := make(map[string]bool, len(ls))
+	for _, l := range ls {
+		k := loginProvider(l) + "/" + strings.ToLower(l.User)
+		on[k] = on[k] || l.On
+	}
+	out := make([]SubscriptionQuota, 0, len(cards))
+	for _, q := range cards {
+		if q.From == "" && q.User != "" {
+			if enabled, found := on[q.Provider+"/"+strings.ToLower(q.User)]; found && !enabled {
+				continue
+			}
+		}
+		out = append(out, q)
+	}
+	return out
 }

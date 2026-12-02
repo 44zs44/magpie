@@ -803,12 +803,22 @@ func rtkAgents(agents []*agent.Agent) []*agent.Agent {
 		agents = detected()
 	}
 	var out []*agent.Agent
+	in := map[string]bool{}
 	for _, a := range agents {
 		sp, ok := rtkSpecs[rtkKind(a.ID)]
 		// an uninstall that left the folder behind (#2254) isn't given rtk,
 		// as the library gives it nothing (Targets); one with rtk's hook
 		// still shows, so the hook can be taken out
 		if ok && (!a.CLIMissing() || sp.has(a)) {
+			out = append(out, a)
+		}
+		in[a.ID] = true
+	}
+	// one whose folder holds only what magpie wrote there, rtk's hook
+	// among it, isn't detected at all (#7994): it shows while it has the
+	// hook, as above
+	for _, a := range agent.All() {
+		if sp, ok := rtkSpecs[rtkKind(a.ID)]; ok && !in[a.ID] && a.WSL == "" && sp.has(a) {
 			out = append(out, a)
 		}
 	}
@@ -818,6 +828,12 @@ func rtkAgents(agents []*agent.Agent) []*agent.Agent {
 // ReadRTK says whether rtk is installed, what it saved, and which agents
 // have it.
 func ReadRTK() *RTKView {
+	return readRTK("")
+}
+
+// readRTK is ReadRTK with version already known, as after installing a
+// release whose version was verified. It doesn't ask the binary again.
+func readRTK(version string) *RTKView {
 	v := &RTKView{Agents: []RTKAgent{}, URL: RTKURL, Path: rtkPath()}
 	if v.Path == "" {
 		if c := rtkInstaller(); c != nil {
@@ -854,7 +870,9 @@ func ReadRTK() *RTKView {
 		v.OffPath = true
 		v.PathDir, v.PathLink = rtkPathDir(v.Path)
 	}
-	if out, err := rtkRun(v.Path, "--version"); err == nil {
+	if version != "" {
+		v.Version = version
+	} else if out, err := rtkRun(v.Path, "--version"); err == nil {
 		v.Version = strings.TrimSpace(strings.TrimPrefix(out, "rtk"))
 	}
 	if c := upgraderOf(v.Path); c != nil {

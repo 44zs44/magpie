@@ -39,6 +39,9 @@ type maskHits struct {
 	n    int
 	hits []gwmw.Hit
 	took time.Duration // how long masking took
+	// unread is how many of its texts the local model hadn't read when
+	// its wait ran out, masked by the rules alone (masking.WithUnread)
+	unread int
 	// key is where noteMasked puts the record's key, for the answer's
 	// writer to tell it what it put back once it is done (redactedHits)
 	key *int64
@@ -48,6 +51,7 @@ func (h *maskHits) add(o maskHits) {
 	h.n += o.n
 	h.hits = append(h.hits, o.hits...)
 	h.took += o.took
+	h.unread += o.unread
 }
 
 // sentOf is a masked body as noteMasked takes it: copied only for a
@@ -123,6 +127,31 @@ func noteChecked(r *http.Request, whole bool, h maskHits) {
 		return
 	}
 	maskrec.Checked(callerOf(r).agent, !whole, h.n > 0 || len(h.hits) > 0)
+	if !whole {
+		noteRulesAlone(r, h)
+	}
+}
+
+// noteRulesAlone counts r's request for its agent (nil: Other) as masked
+// by the rules alone where the local model hadn't read some of its texts
+// when its wait ran out (h.unread). noteChecked calls it for a chat turn
+// and a native call; every other request masking reads (a search's
+// query, Jev's view of a turn, an image's or a video's prompt, an
+// embeddings, speech or transcription input, a Codex compaction) calls it
+// beside its noteMasked, once a request. Only chat turns were counted,
+// so a one-text request such as these ran out its 2s with the log alone
+// saying so (AlanWu-lab, plugins#1749, on 0.1.5223).
+// TestEveryMaskedRequestCountsRulesAlone holds every caller of noteMasked
+// to it.
+func noteRulesAlone(r *http.Request, h maskHits) {
+	if h.unread == 0 {
+		return
+	}
+	agent := ""
+	if r != nil {
+		agent = callerOf(r).agent
+	}
+	maskrec.RulesAlone(agent)
 }
 
 // noteBlocked records a request held back for a value the user set to

@@ -100,7 +100,16 @@ var (
 	marketErr  error // why marketList isn't a list just fetched; nil when it is
 	npmMu      sync.Mutex
 	npmCache   map[string]npmEntry // nil until read from npmCacheFile
+	// npmFailed is why npm's last ask of each package got no answer, and
+	// when: the hourly update look's Last checked says why, as a Check
+	// does (npmSaid). In memory only; npmMu held.
+	npmFailed = map[string]npmFail{}
 )
+
+type npmFail struct {
+	err error
+	at  time.Time
+}
 
 // npmEntry is what npm said of a package, and when; kept on disk beside
 // the market's copy, so a magpie just started shows it before npm answers.
@@ -118,6 +127,11 @@ var (
 	npmEach      = 6 * time.Second
 	npmAll       = 8 * time.Second
 )
+
+// npmAsks are the asks of npm under way, for the tests to wait on: one
+// outlives the Info that started it when Info didn't wait for it, or
+// stopped waiting at npmAll.
+var npmAsks sync.WaitGroup
 
 func npmCacheFile() string { return filepath.Join(filepath.Dir(marketCache()), "plugin-npm.json") }
 
@@ -345,10 +359,11 @@ func (e *statusError) Error() string { return e.URL + ": " + e.Status }
 func npmPath(name string) string { return strings.Replace(url.PathEscape(name), "%40", "@", 1) }
 
 // Info is what npm says of each package, asked at most hourly: a few at a
-// time, and for no longer than npmAll in all (or ctx). A package npm didn't
-// answer for in time is what it said last, or missing when it never has;
-// its answer, when it comes, is kept for the next time. A package npm
-// doesn't have has no Version.
+// time, and for no longer than npmAll in all (or ctx). A package npm
+// answered for before is what it said last, at once, while it is asked
+// again; one it never answered for is waited on, and missing when it
+// doesn't answer in time. An answer, when it comes, is kept for the next
+// time. A package npm doesn't have has no Version.
 func Info(ctx context.Context, names []string) map[string]NPM {
 	return infoWithin(ctx, names, time.Hour)
 }
@@ -374,27 +389,45 @@ func infoWithin(ctx context.Context, names []string, age time.Duration) map[stri
 		}
 		asked[n] = true
 		e, hit := cache[n]
+		said := false
 		if hit {
 			// what it said last, until it says otherwise
 			if !e.missingStale(time.Hour) {
-				out[n] = e.Info
+				out[n], said = e.Info, true
 			}
 			if time.Since(e.At) < age {
 				continue
 			}
 		}
-		wg.Add(1)
-		go func(n string) {
-			defer wg.Done()
+		// what it said last is the answer now, and npm's newer one is
+		// kept for the next ask: Discover's week waited up to npmAll on
+		// packages it already had an answer for (the owner, 11-27: 「这个
+		// 加载特别慢」). The update check (age 0) still waits for npm.
+		hold := !said || age == 0
+		if hold {
+			wg.Add(1)
+		}
+		npmAsks.Add(1)
+		go func(n string, hold bool) {
+			defer npmAsks.Done()
+			if hold {
+				defer wg.Done()
+			}
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			c, cancel := context.WithTimeout(bg, npmEach)
-			info, ok := npmInfo(c, n)
+			info, err := npmAsk(c, n)
 			cancel()
-			if !ok {
-				return // npm didn't answer: what it said last
+			if err != nil && !errors.Is(err, errNotFound) {
+				// npm didn't answer: what it said last, and why not
+				npmMu.Lock()
+				npmFailed[n] = npmFail{err, time.Now()}
+				npmMu.Unlock()
+				return
 			}
+			// not on npm: known, and kept, as no version
 			npmMu.Lock()
+			delete(npmFailed, n)
 			npmCached()[n] = npmEntry{info, time.Now()}
 			saveNPM()
 			npmMu.Unlock()
@@ -403,7 +436,7 @@ func infoWithin(ctx context.Context, names []string, age time.Duration) map[stri
 				out[n] = info
 			}
 			mu.Unlock()
-		}(n)
+		}(n, hold)
 	}
 	npmMu.Unlock()
 	done := make(chan struct{})
@@ -476,14 +509,6 @@ func repoURL(v any) string {
 	return s
 }
 
-func npmInfo(ctx context.Context, name string) (NPM, bool) {
-	info, err := npmAsk(ctx, name)
-	if err != nil {
-		return NPM{}, errors.Is(err, errNotFound) // not on npm: known, and kept
-	}
-	return info, true
-}
-
 // npmAsk is what npm says of the package now, or why it said nothing:
 // errNotFound when it has no such package.
 func npmAsk(ctx context.Context, name string) (NPM, error) {
@@ -508,6 +533,12 @@ func npmAsk(ctx context.Context, name string) (NPM, error) {
 	var weekly int
 	go func() {
 		defer wg.Done()
+		// npm's download counts are npm's own (api.npmjs.org): a registry
+		// the user named has none, and a network that allows only it
+		// warns of every request to npm (#8233), so they go unsaid
+		if _, _, official := npmBase(name); !official {
+			return
+		}
 		b, err := fetchJSON(ctx, npmDownloads+"/downloads/point/last-week/"+npmPath(name), 64<<10)
 		if err != nil {
 			return
@@ -640,6 +671,9 @@ func searchNPM(ctx context.Context, text string, keep func(string, []string) boo
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, err
 	}
+	if plain := PlainKeywords(text); len(r.Objects) == 0 && plain != text {
+		return searchNPM(ctx, plain, keep)
+	}
 	var out []Hit
 	for _, o := range r.Objects {
 		p := o.Package
@@ -652,6 +686,24 @@ func searchNPM(ctx context.Context, text string, keep func(string, []string) boo
 		}})
 	}
 	return out, nil
+}
+
+// PlainKeywords is a search's text with each keywords: qualifier as the
+// plain word it names: "keywords:pi-package rename" is "pi-package
+// rename". npmmirror (the 「国内镜像」 switch, or a user's own registry
+// pointed at it) knows no qualifier and answers {"objects":[],"total":0}
+// to any text that has one, while its plain search finds the packages
+// with the keyword (eachg0 on X: pi-rename not found), so a search that
+// came back empty is asked again in plain words and the keyword is
+// checked here.
+func PlainKeywords(text string) string {
+	f := strings.Fields(text)
+	for i, w := range f {
+		if k, ok := strings.CutPrefix(w, "keywords:"); ok && k != "" {
+			f[i] = strings.ReplaceAll(k, ",", " ")
+		}
+	}
+	return strings.Join(f, " ")
 }
 
 // Page is a package's page: its README and when it last changed.
@@ -670,8 +722,18 @@ func Readme(ctx context.Context, name string) (Page, error) { return ReadmeIn(ct
 // and the like) in place of its README.md, from its folder where it is
 // installed and from npm's or GitHub's copy where it isn't. Without one,
 // or with lang "" or English, the README.md.
-func ReadmeIn(ctx context.Context, name, lang string) (Page, error) {
+func ReadmeIn(ctx context.Context, name, lang string) (page Page, err error) {
 	if IsGit(name) {
+		// a git plugin's date is its release's or tag's (#5206, hoomoli),
+		// asked beside the README, not after it. It is optional: a lookup
+		// that fails leaves the README and the date it came with
+		date := make(chan time.Time, 1)
+		go func() { date <- githubDateKept(ctx, name) }()
+		defer func() {
+			if at := <-date; err == nil && !at.IsZero() {
+				page.Updated = at
+			}
+		}()
 		// one not installed yet (a repository tagged magpie-plugin): its
 		// README as GitHub has it
 		if _, err := os.Stat(Target(name)); err != nil {
@@ -815,7 +877,11 @@ func installedOwn(spec string) (own struct {
 	Icon string `json:"icon"`
 	Name string `json:"name"`
 }) {
-	b, err := os.ReadFile(filepath.Join(Target(spec), "package.json"))
+	target := Target(spec)
+	if st, err := os.Stat(target); err == nil && !st.IsDir() {
+		target = filepath.Dir(target)
+	}
+	b, err := os.ReadFile(filepath.Join(target, "package.json"))
 	if err != nil {
 		return own
 	}
@@ -883,6 +949,7 @@ func ownSummary(raw json.RawMessage) map[string]string {
 // Upgrade installs the newest version of one plugin: npm's, or its git
 // repository's commit now. One bun won't install says why.
 func Upgrade(ctx context.Context, name string) error {
+	name = WithoutUser(name)
 	for _, e := range Load().Plugins {
 		if (Name(e.Spec) == name || e.Spec == name) && IsGit(e.Spec) {
 			err := reinstall(ctx, e.Spec)

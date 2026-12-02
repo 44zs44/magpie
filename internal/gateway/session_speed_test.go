@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // curveClock is a meter's clock the test moves by hand.
@@ -112,6 +114,19 @@ func (m *curveMeter) roundBytes(session string) int64 {
 	for k, t := range m.m {
 		if k.session == session {
 			return t.roundBytes
+		}
+	}
+	return 0
+}
+
+// estimateOf is session's round average as the bytes estimate has it.
+func (m *curveMeter) estimateOf(session string) float64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, t := range m.m {
+		if k.session == session && t.roundSecs > 0 {
+			rate, _ := liveRates.rate(t.provider, t.model)
+			return float64(t.roundBytes) / float64(t.roundSecs) * rate
 		}
 	}
 	return 0
@@ -288,5 +303,110 @@ func TestSessionCurveFromCodexOwnSignIn(t *testing.T) {
 	// four replies of five content bytes, each five tokens
 	if sp[0].Output != 20 {
 		t.Fatalf("output %d, want 20", sp[0].Output)
+	}
+}
+
+// A round's average is its finished replies' pace as the Usage page
+// counts it: answer tokens over the whole request. Hidden reasoning alone
+// supplies no measured pace, even when the live content byte estimate
+// would show one (HaoSang15036 on X).
+func TestSessionAverageIsTheRepliesPace(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		events []string
+		out    int
+		answer int
+	}{
+		{"hidden reasoning, then a tool call", []string{
+			`~data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"check","arguments":""}}]}}]}`,
+			`~data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.go\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":420,"completion_tokens_details":{"reasoning_tokens":400}}}`,
+			`data: [DONE]`,
+		}, 420, 0},
+		{"hidden reasoning, then an answer", []string{
+			`~data: {"choices":[{"delta":{"content":"Hello"}}]}`,
+			`~data: {"choices":[{"delta":{"content":" there"}}]}`,
+			`~data: {"choices":[{"delta":{"content":" friend"}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":440,"completion_tokens_details":{"reasoning_tokens":400}}}`,
+			`data: [DONE]`,
+		}, 440, 40},
+		{"a plain answer", []string{
+			`~data: {"choices":[{"delta":{"content":"Hello"}}]}`,
+			`~data: {"choices":[{"delta":{"content":" there"}}]}`,
+			`~data: {"choices":[{"delta":{"content":" friend"}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":40}}`,
+			`data: [DONE]`,
+		}, 40, 40},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fresh(t)
+			freshRates(t)
+			up := httptest.NewServer(&thinking{lead: unseenLead, paced: paced{events: c.events, gap: 150 * time.Millisecond}})
+			t.Cleanup(up.Close)
+			if err := provider.Save(provider.Provider{ID: "fake", Name: "Fake", Chat: up.URL + "/v1", Key: "k", Models: []string{"m1"}}); err != nil {
+				t.Fatal(err)
+			}
+			// rated, so the bytes estimate would show: a content byte is
+			// 20 tokens, about what this reply's own bytes teach
+			learnRate("fake", "m1", 1, 20)
+			s := New()
+			clock := &curveClock{}
+			clock.at.Store(7_000_000)
+			s.curves.now = clock.now // every byte in one second
+			req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"fake/m1","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set(SessionHeader, "sess-pace")
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, req)
+			u := lastUsage(t)
+			n, w := (usage.Row{Record: u}).Decode()
+			if rec.Code != 200 || u.Output != c.out {
+				t.Fatalf("%d %+v (%d/%d) %s", rec.Code, u, n, w, rec.Body)
+			}
+			if c.answer == 0 {
+				if n != 0 || w != 0 {
+					t.Fatalf("hidden reasoning counted %d/%d", n, w)
+				}
+			} else if n != c.answer || w != u.Millis {
+				t.Fatalf("reply not counted over its whole time: %d/%d, %+v", n, w, u)
+			}
+			clock.tick(1)
+			sp := s.Speeds()
+			if len(sp) != 1 || sp[0].Session != "sess-pace" || !sp[0].Rated {
+				t.Fatalf("speeds %+v", sp)
+			}
+			var want float64
+			if w > 0 {
+				want = math.Round(float64(n)*10000/float64(w)) / 10
+			}
+			if sp[0].Avg != want {
+				t.Fatalf("round average %v tok/s, want the reply's %v (%d tokens in %d ms); the bytes estimate is %v", sp[0].Avg, want, n, w, s.curves.estimateOf("sess-pace"))
+			}
+		})
+	}
+}
+
+// The round's paces start again with the round, and a request with no
+// session adds to none.
+func TestSessionPaceRounds(t *testing.T) {
+	freshRates(t)
+	learnRate("p", "m", 100, 100)
+	m, c := meterAt(3_000_000)
+	shut := m.open("a", "s")
+	m.add("a", "s", "p", "m", 1000)
+	m.decoded("a", "s", 300, 3000)
+	m.decoded("a", "s", 100, 1000)
+	m.decoded("a", "", 100, 1)
+	c.tick(1)
+	shut()
+	if sp := onlySpeed(t, m); sp.Avg != 100 || sp.Output != 1000 {
+		t.Fatalf("400 tokens over 4s read %+v, want Avg 100", sp)
+	}
+	c.tick(int64(curveRound/time.Second) + 1)
+	shut = m.open("a", "s")
+	m.add("a", "s", "p", "m", 10)
+	c.tick(1)
+	shut()
+	if sp := onlySpeed(t, m); sp.Avg != 10 {
+		t.Fatalf("a new round kept the old one's paces: %+v", sp)
 	}
 }

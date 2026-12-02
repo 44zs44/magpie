@@ -133,23 +133,21 @@ func usagePriceCacheKey(now time.Time) string {
 	// one catalog for the providers and the group names read below (#5978)
 	defer provider.Hold()()
 	_, offset := now.Zone()
-	meta := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d", statKey(settings.Path()), statKey(provider.Path()), catalog.CacheKey(), liveListKey("antigravity"), now.Format("2006-01-02"), now.Location(), offset)
+	meta := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d", statKey(settings.Path()), statKey(provider.Path())+provider.KeyRatesKey(), catalog.CacheKey(), liveListKey("antigravity"), now.Format("2006-01-02"), now.Location(), offset)
 	// Sign-ins and plugin lists can change independently of providers.json.
 	// Their identity and price feeds affect both grouping and historical costs.
 	h := sha256.New()
 	st := settings.Load()
 	prices, _ := json.Marshal(st.ModelPrices)
 	aliases := provider.UsageRenames().Key()
-	// and the names models' usage is counted under, which the groups key on
-	fmt.Fprint(h, string(prices), string(aliases), provider.UsageNamesKey())
-	for _, current := range provider.All() {
-		fmt.Fprintf(h, "%q:%q:%v:%t:%t:%t;", current.ID, current.Where(), current.Catalogs(), current.IsPlugin(), current.Account == nil, current.Key != "")
-		if current.Account != nil {
-			// a plan prices calls too: Codex's auto-review is free on a
-			// paid ChatGPT plan only (provider.ChatGPTReviewFree)
-			fmt.Fprintf(h, "%q;", current.Account.Plan)
-		}
-		fmt.Fprint(h, liveListKey(current.ID))
+	// the providers, their plans and the names models' usage is counted
+	// under (which the groups key on), kept while nothing they come from
+	// changed: built at each Usage poll, they were a fifth of what a page
+	// left open allocated
+	providers, ids := provider.UsagePriceKey()
+	fmt.Fprint(h, string(prices), string(aliases), providers)
+	for _, id := range ids {
+		fmt.Fprint(h, liveListKey(id))
 	}
 	meta += fmt.Sprintf("|%x", h.Sum(nil))
 	// and the clients the user counts as agents (#1958)

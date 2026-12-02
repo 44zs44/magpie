@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,7 +117,6 @@ func TestReadsQuietSessionsOnce(t *testing.T) {
 	sb.session("going", 5*time.Minute, "going: one", "two")
 	sb.session("short", time.Hour, "short: hi")
 	sb.session("sub", time.Hour, "sub: one", "two").ParentSession = "quiet"
-	sb.session("gw", time.Hour, "gw: one", "two").Gateway = true
 	sb.session("old", 8*24*time.Hour, "old: one", "two")
 	sb.session("own", time.Hour, "own: one", "two").Agent = Agent
 	sb.session("unread", time.Hour).Transcript = false
@@ -179,6 +179,31 @@ func TestReadsQuietSessionsOnce(t *testing.T) {
 	}
 }
 
+// A finding that says no scope goes where memory_save would put it
+// (memory.DefaultScope, #8188): how the user wants things everywhere, a
+// fact in the conversation's project.
+func TestUnsaidScopeFollowsKind(t *testing.T) {
+	sb := newSandbox(t)
+	on(t, "")
+	sb.session("quiet", time.Hour, "quiet: we deploy with make ship", "answer me in Chinese")
+	sb.reply = func(user string) (string, error) {
+		return `[
+			{"text":"Answers in Chinese","kind":"preference","quote":"answer me in Chinese"},
+			{"text":"Deploys go out with make ship","kind":"fact","quote":"we deploy with make ship"}
+		]`, nil
+	}
+	if res, err := Run(context.Background(), "auto/m", sb.complete); err != nil || res.Added != 2 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	proj := memory.ProjectOf(filepath.Join(sb.dir, "proj"))
+	want := map[string]string{"Answers in Chinese": memory.Global, "Deploys go out with make ship": "project:" + proj.Key}
+	for _, m := range memories(t) {
+		if want[m.Text] != m.Scope {
+			t.Errorf("%s: kept in %s, want %s", m.Text, m.Scope, want[m.Text])
+		}
+	}
+}
+
 // What the model is sent: the user's and the assistant's words, not
 // thinking or tool calls; the memories already known; and instructions
 // that name neither the app nor a vendor.
@@ -203,6 +228,12 @@ func TestWhatIsSent(t *testing.T) {
 	for _, w := range []string{"secret thoughts", "rm -rf"} {
 		if strings.Contains(user, w) {
 			t.Errorf("sent: %q", w)
+		}
+	}
+	// a project's rules are left to its own files (flying_crp on X)
+	for _, w := range []string{"A rule or convention of one project belongs in the project's own instruction files and docs", "Never keep an item that disagrees with what the project's files say", "what the project's instruction files or docs say"} {
+		if !strings.Contains(sys, w) {
+			t.Errorf("the instructions lack %q", w)
 		}
 	}
 	for _, w := range []string{"magpie", "claude", "codex", "openai", "anthropic", "gpt", "gemini"} {
@@ -536,7 +567,7 @@ func TestKeepOffAsksNoModel(t *testing.T) {
 			default:
 			}
 			return "m/x"
-		}, nil)
+		}, nil, nil)
 	}()
 	// a hundred rounds, at least, of 1ms each while off
 	select {
@@ -547,5 +578,67 @@ func TestKeepOffAsksNoModel(t *testing.T) {
 	if _, err := change(func(s *State) { s.On = true }); err != nil {
 		t.Fatal(err)
 	}
+	<-asked // the round after, waited on and not timed
+}
+
+// A magpie that doesn't serve the gateway (the app beside the service,
+// magpie web beside the app) leaves reading and tidying to the one that
+// does: switched on, its rounds ask no model and write no run into
+// distill.json, where the Memory tab would show its failure. Once it
+// serves the gateway, the next round reads (#7399).
+func TestKeepReadsOnlyWhereTheGatewayIsServed(t *testing.T) {
+	newSandbox(t)
+	if _, err := change(func(s *State) { s.On = true }); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	asked := make(chan struct{}, 1)
+	rounds := make(chan struct{})
+	var serving atomic.Bool
+	done := make(chan struct{})
+	t.Cleanup(func() { cancel(); <-done })
+	go func() {
+		defer close(done)
+		Keep(ctx, time.Millisecond, time.Millisecond, func() string {
+			select {
+			case asked <- struct{}{}:
+			default:
+			}
+			return ""
+		}, nil, func() bool {
+			s := serving.Load()
+			select {
+			case rounds <- struct{}{}:
+			case <-ctx.Done():
+			}
+			return s
+		})
+	}()
+	// twenty rounds counted, not timed, without the gateway served here
+	for range 20 {
+		select {
+		case <-rounds:
+		case <-asked:
+			t.Fatal("not serving the gateway, it asked for a model")
+		}
+	}
+	select {
+	case <-asked:
+		t.Fatal("not serving the gateway, it asked for a model")
+	default:
+	}
+	if st, err := Load(); err != nil || !st.Last.IsZero() || st.Error != "" {
+		t.Fatalf("not serving the gateway, a run was written: %+v %v", st, err)
+	}
+	serving.Store(true)
+	go func() {
+		for {
+			select {
+			case <-rounds:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 	<-asked // the round after, waited on and not timed
 }

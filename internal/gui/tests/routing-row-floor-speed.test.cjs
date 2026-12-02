@@ -19,8 +19,8 @@ const now = new Date();
 const seat = { id: "zcode", provider: "zcode", name: "ZCode", who: "me@example.com", kind: "account", model: "glm-5.2" };
 // [out, ms, ttft, extra]: newest first
 const timing = [
-  [600, 8000, 2000, {}], // measured: 100 tok/s
-  [1500, 9000, 3000, { reasoning: 1200, reasoningHidden: true }], // a tool call after hidden reasoning: ≥50
+  [600, 8000, 2000, {}], // measured over the whole request: 75 tok/s
+  [1500, 9000, 3000, { reasoning: 1200, reasoningHidden: true }], // 300 answer tokens over the whole 9 s: ≥33
   [2400, 20000, 5000, { flow: 200 }], // its content let go in a burst: ≥120 over the whole request
   [300, 5000, 4900, {}], // too little after its first token, too little in all: none
 ];
@@ -84,7 +84,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             return v ? t("{n} tok/s", { n: ledNum(Math.round(v)) }) : f ? "≥" + t("{n} tok/s", { n: ledNum(Math.round(f)) }) : "";
           }), routes.map(ledgerRow));
           assert.equal(usage.filter(Boolean).length, 3, `the Requests tab gives three of them a speed: ${JSON.stringify(usage)}`);
-          assert.match(usage[1], /^≥50\b/);
+          assert.match(usage[1], /^≥33\b/);
           assert.match(usage[2], /^≥120\b/);
           for (let i = 0; i < routes.length; i++) {
             const speed = rows.nth(i).locator(".rt-metric.speed .v");

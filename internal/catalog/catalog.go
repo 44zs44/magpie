@@ -47,6 +47,11 @@ type Model struct {
 	// APIs, when the vendor says, are the APIs the model is served on
 	// ("chat", "responses", "anthropic"); empty is not known.
 	APIs []string `json:",omitempty"`
+	// Prefers, on a model of another magpie's list, is the API that magpie
+	// asks it on best (magpie_prefers): "responses" for a GPT its OpenAI
+	// key or ChatGPT sign-in is best asked on there, or a routing group
+	// whose members are; "" when it didn't say.
+	Prefers string `json:",omitempty"`
 	// Endpoints, in magpie's own models for an agent, are the gateway
 	// paths a request for it is relayed on as it is
 	// (provider.NativeEndpoints, /v1/models' native_endpoints); a group's
@@ -125,6 +130,11 @@ type Model struct {
 	// (gateway Request.Tier): Codex offers it the tiers of its own entry
 	// for the same model, Fast on another GPT model.
 	OwnTier bool `json:",omitempty"`
+	// FastOffered is set on a model the user said serves Fast though its
+	// vendor's list offers no tier (provider.FastOffered, #8107): Codex is
+	// offered Fast on the entry the vendor lists it under too. Not kept
+	// with a list: it is the user's, worked out each time.
+	FastOffered bool `json:"-"`
 	// CodexFast is set on a GPT model a ChatGPT account serves itself, not
 	// through a routing group: one Codex's /fast (service_tier "priority")
 	// is asked of, which OpenCode is offered as fast variants (#2379).
@@ -152,7 +162,8 @@ type Model struct {
 	// including models whose ids don't name Jev.
 	Decides bool `json:",omitempty"`
 	// Free is set on a model a subscription serves at no cost to its
-	// allowance: WorkBuddy's "credits": "x0.00".
+	// allowance: WorkBuddy's "credits": "x0.00", OpenCode Go's
+	// "monthly_usage": null.
 	Free bool `json:",omitempty"`
 	// Rate is what a request costs of a subscription's credits, as a
 	// multiple, when its vendor lists it: Qoder's price_factor (0.5),
@@ -161,6 +172,9 @@ type Model struct {
 	// RateWas is the rate before a discount running now, when the vendor
 	// says it: Qoder's Qwen3.8-Flash at 0× with 0.1× struck through.
 	RateWas float64 `json:",omitempty"`
+	// Tag is a plugin's own few words on the model (plugin.Model's Tag),
+	// shown beside it as written; "" is none.
+	Tag string `json:",omitempty"`
 	// Reasoning is set on a model that thinks, whether or not it takes
 	// levels: mimo-v2.6-flash thinks with a switch alone (#402).
 	Reasoning bool `json:",omitempty"`
@@ -168,6 +182,12 @@ type Model struct {
 	// with no way to turn it off: Kimi Code's supports_thinking_type
 	// "only" (reasoning.type). Kimi Code is told always_thinking for it.
 	AlwaysThinks bool `json:",omitempty"`
+	// AsksAdaptively is set on a routing group dsh asks on Messages whose
+	// every member is asked adaptively there (gateway.AsksAdaptively,
+	// which a group's own id doesn't answer): dsh gives it pi-ai's
+	// forceAdaptiveThinking, as it does such a member alone, so its xhigh
+	// and max aren't clamped to a high budget (#6778).
+	AsksAdaptively bool `json:",omitempty"`
 	// DynamicTools is set on a model its vendor's list says loads tools
 	// mid-conversation: Kimi Code's supports_dynamic_tools
 	// (tools.dynamic_load). Kimi Code is told dynamically_loaded_tools.
@@ -434,6 +454,10 @@ type mdModel struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	ReleaseDate string `json:"release_date"`
+	// Status is models.dev's word on the model at this provider: "alpha",
+	// "beta", or "deprecated" for one the vendor has stopped serving
+	// (Deprecated)
+	Status string `json:"status"`
 	// Family is the line models.dev puts the model in (gpt-sol, mimo):
 	// the levels a new one it lists without any most likely takes
 	Family      string `json:"family"`
@@ -615,6 +639,9 @@ var (
 	// names are the models' names, by bare id, as most of the providers
 	// serving them give it
 	names map[string]string
+	// dates are the models' release dates (YYYY-MM-DD), by bare id, as
+	// most of the providers serving them give it (ReleasedOf)
+	dates map[string]string
 	// listed are the bare ids of every model models.dev lists, whatever it
 	// says of them: an id listed is never taken for another (renamed)
 	listed map[string]bool
@@ -684,10 +711,14 @@ func loadGen() (map[string]mdProvider, int) {
 				}
 				var m map[string]mdProvider
 				if json.Unmarshal(b, &m) == nil && len(m) > 0 {
+					// and the embedding models v1 leaves out, which
+					// models.dev's v2 lists and prices (embeddings.go)
+					addEmbeddings(m, readEmbeddings())
 					shareCatalog(m)
 					mdev = m
 					votes, reasons := map[string]int{}, map[string]int{}
 					named := map[string]map[string]int{}
+					dated := map[string]map[string]int{}
 					sizes, outs := map[string]map[int]int{}, map[string]map[int]int{}
 					whole := map[string]map[int]map[int]int{}
 					levels := map[string]map[string]int{}
@@ -713,6 +744,12 @@ func loadGen() (map[string]mdProvider, int) {
 								named[who] = map[string]int{}
 							}
 							named[who][x.Name]++
+						}
+						if x.ReleaseDate != "" {
+							if dated[who] == nil {
+								dated[who] = map[string]int{}
+							}
+							dated[who][x.ReleaseDate]++
 						}
 						// This vote answers what the catalog lists for the
 						// model across providers. A verified provider's toggle
@@ -857,6 +894,10 @@ func loadGen() (map[string]mdProvider, int) {
 					for id, by := range named {
 						names[id] = mostNamed(by)
 					}
+					dates = map[string]string{}
+					for id, by := range dated {
+						dates[id] = mostDated(by)
+					}
 					thinks = map[string]bool{}
 					for id, v := range reasons {
 						if v > 0 {
@@ -889,7 +930,7 @@ func Reset() {
 	gen++
 	resets.Add(1)
 	mdev, images, inputs, windows, outputs, efforts, thinks, names, listed, canonical, labs, normal = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
-	wholes = nil
+	wholes, dates = nil, nil
 	loadMu.Unlock()
 	if Forget != nil {
 		Forget()
@@ -961,7 +1002,9 @@ func syncLock(ctx context.Context, onlyIfMissing bool) error {
 	// the lab catalog beside it is best effort: without it the provider
 	// catalog answers alone, and one kept before is kept
 	labsChanged, _ := syncLabs(ctx)
-	if changed || labsChanged {
+	// and v2's embedding models likewise (embeddings.go)
+	embeddingsChanged, _ := syncEmbeddings(ctx)
+	if changed || labsChanged || embeddingsChanged {
 		Reset()
 		Touched() // names, reasoning levels and context windows may be others
 	}
@@ -969,14 +1012,25 @@ func syncLock(ctx context.Context, onlyIfMissing bool) error {
 }
 
 // Stale reports whether no catalog exists or the cache is older than a day
-// (fresh.go), or magpie's has no lab catalog beside it yet (labs.go).
+// (fresh.go), or magpie's has no lab catalog or v2 embedding models
+// beside it yet (labs.go, embeddings.go).
 func Stale() bool {
 	src := Source()
-	if src == "" || labsMissing() {
+	if src == "" || labsMissing() || embeddingsMissing() {
 		return true
 	}
 	st, err := os.Stat(src)
 	return err != nil || time.Since(st.ModTime()) > staleAfter
+}
+
+// Deprecated says models.dev marks the model deprecated at the provider:
+// OpenCode Go's hungerg-free, which Go answers 410 "Model hungerg-free has
+// been deprecated. Use step-5 instead." (plugins#1818). OpenCode's own
+// client leaves such a model out of its lists (models-dev.ts, status !==
+// "deprecated").
+func Deprecated(providerID, modelID string) bool {
+	m, ok := load()[providerID].Models[modelID]
+	return ok && m.Status == "deprecated"
 }
 
 // PriceOf is the list price of a models.dev provider's model, if known.
@@ -1000,7 +1054,11 @@ func PriceOf(providerID, modelID string) (Price, bool) {
 // at $8/$40, twice too, "across the full context window". A mode lists no
 // long-context price or 1-hour cache write, so std's are scaled by the
 // mode's own ratio to std, part by part.
-func TierPrice(std Price, model, tier string) (Price, bool) {
+//
+// A tier OpenAI prices as a multiple of the standard rate that changes on
+// a date (tierTimes: GPT-6.2's Ultrafast, which models.dev lists with no
+// cost) is std times the multiple in force at at, the call's own time.
+func TierPrice(std Price, model, tier string, at time.Time) (Price, bool) {
 	tier = strings.ToLower(strings.TrimSpace(tier))
 	if tier == "" || tier == "default" || tier == "auto" {
 		return Price{}, false
@@ -1010,6 +1068,11 @@ func TierPrice(std Price, model, tier string) (Price, bool) {
 		m, ok := all[maker].Models[model]
 		if !ok || m.Cost == nil || !m.Cost.Same(std) {
 			continue
+		}
+		if maker == "openai" {
+			if x, _ := TierTimes(model, tier, at); x > 0 {
+				return std.Times(x), true
+			}
 		}
 		for _, mode := range m.Experimental.Modes {
 			c, body := mode.Cost, mode.Provider.Body
@@ -1035,6 +1098,72 @@ func TierPrice(std Price, model, tier string) (Price, bool) {
 		}
 	}
 	return Price{}, false
+}
+
+// tierTimes are the service tiers OpenAI's pricing page prices as a
+// multiple of a model's standard rate, from a date on: "Ultrafast costs 3
+// times the Standard rate through February 28, 2027" and "6 times the
+// Standard rate starting March 1, 2027 (Pacific time)", for GPT-6.2 Astra
+// and GPT-6.2 Sol (mu33410 on X). models.dev lists their Ultrafast mode
+// with no cost, so it was billed at the standard rate, below Fast's.
+var tierTimes = func() map[[2]string][]tierRate {
+	pt, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		pt = time.FixedZone("PST", -8*3600) // March 1st is before DST
+	}
+	ultra := []tierRate{{Times: 3}, {From: time.Date(2027, 3, 1, 0, 0, 0, 0, pt), Times: 6}}
+	return map[[2]string][]tierRate{{"gpt-6.2-astra", "ultrafast"}: ultra, {"gpt-6.2-sol", "ultrafast"}: ultra}
+}()
+
+type tierRate struct {
+	From  time.Time // zero: from the start
+	Times float64
+}
+
+// TierTimes is the multiple of model's standard rate OpenAI bills tier at
+// a call made at at (tierTimes), and which of its rates that is, for a
+// cache to tell calls on either side of a change apart; 0 when the tier
+// isn't priced that way. A zero at is now.
+func TierTimes(model, tier string, at time.Time) (float64, int) {
+	rates := tierTimes[[2]string{bareID(model), strings.ToLower(strings.TrimSpace(tier))}]
+	if at.IsZero() {
+		at = time.Now()
+	}
+	x, n := 0.0, -1
+	for i, r := range rates {
+		if !at.Before(r.From) {
+			x, n = r.Times, i
+		}
+	}
+	return x, n
+}
+
+// planTierTimes are the multiples of a model's Standard rate that a ChatGPT
+// plan's included usage (Codex's windows) is drawn down at in a service
+// tier, from the "Included usage" column of OpenAI's Codex pricing page
+// (learn.chatgpt.com/docs/pricing, Speed multipliers). They are not the
+// API's or credits' rates: Fast on GPT-6.1 and GPT-6 is 2x in credits but
+// 2.5x of the plan, and Ultrafast on GPT-6.2 is 3x in credits through
+// 2027-02-28 but 6x of the plan throughout (mu33410 on X: a week of
+// GPT-6.2 Ultrafast read as half the allowance of a week without it).
+var planTierTimes = map[[2]string]float64{
+	{"gpt-6.2-astra", "priority"}: 2, {"gpt-6.2-sol", "priority"}: 2,
+	{"gpt-6.1-sol", "priority"}: 2.5, {"gpt-6.1-terra", "priority"}: 2.5,
+	{"gpt-6-astra", "priority"}: 2.5, {"gpt-6-sol", "priority"}: 2.5, {"gpt-6-luna", "priority"}: 2.5,
+	{"gpt-6.2-astra", "ultrafast"}: 6, {"gpt-6.2-sol", "ultrafast"}: 6,
+	{"gpt-6-astra", "ultrafast"}: 8, {"gpt-6.1-sol", "ultrafast"}: 8,
+}
+
+// PlanTierTimes is the multiple of model's Standard rate a ChatGPT plan's
+// included usage is drawn down at in tier ("priority" for Fast,
+// "ultrafast"), and whether OpenAI says one (planTierTimes).
+func PlanTierTimes(model, tier string) (float64, bool) {
+	tier = strings.ToLower(strings.TrimSpace(tier))
+	if tier == "fast" {
+		tier = "priority" // Codex's own word for it
+	}
+	x, ok := planTierTimes[[2]string{bareID(model), tier}]
+	return x, ok
 }
 
 // PricedBy is the list price the first of providers (models.dev ids)
@@ -1086,6 +1215,11 @@ func pricedBy(all map[string]mdProvider, at int, providers []string, id string) 
 	// and a relay's rename of a model none of them lists as given
 	// (claude-deepseek-v4.1-flash[1M] is deepseek-v4.1-flash, #1383)
 	if r, _, ok := renamed(b); ok {
+		return PricedBy(providers, r)
+	}
+	// A dotted version can be known only after the window mark comes off,
+	// too. A listed window variant still stands as its own model.
+	if r, _ := unmarked(b); r != b && !knownModel(b) {
 		return PricedBy(providers, r)
 	}
 	return Price{}, false
@@ -1536,6 +1670,18 @@ func IsOneOf(id string, ids map[string]bool) bool {
 	return ok
 }
 
+// IsOneLike is IsOneOf for models a rule names by their id rather than a
+// list: whether like takes the model of this id, by the id or any spelling
+// IsOneOf hears (a relay's rename, a tag in brackets, ":official", the
+// model the user said it is). like gets bare ids, lowercase. A rule kept
+// so reaches a model newer than any list: provider.OffersUltra's every GPT
+// Sol, Astra and Terra.
+func IsOneLike(id string, like func(bare string) bool) bool {
+	load()
+	_, ok := lookupBy(bareID(id), func(b string) (bool, bool) { return true, like(b) }, true, true)
+	return ok
+}
+
 // KnowsAsWritten is Knows without another spelling (normalFor): the
 // usage report sends a model's id only when models.dev knows it as
 // written, so an id a user typed that only folds into a known one
@@ -1567,6 +1713,17 @@ func Lists(id string) bool {
 func SeesImages(id string) bool {
 	load()
 	v, _ := lookup(id, images)
+	return v
+}
+
+// ReleasedOf is the day models.dev says a model of this id came out
+// (YYYY-MM-DD), as most of the providers it lists serving it give it,
+// found as SeesImages finds it: a relay's or a plugin's model that its
+// own list gives no date is dated as models.dev dates it. "" when it
+// doesn't know the model or gives no date.
+func ReleasedOf(id string) string {
+	load()
+	v, _ := lookup(id, dates)
 	return v
 }
 
@@ -1766,24 +1923,38 @@ func lookupAs[T any](id string, table map[string]T, spellings bool) (T, bool) {
 // lookupIn is lookupAs for a bare id, the user's word heard only with
 // user, as contextIn.
 func lookupIn[T any](b string, table map[string]T, spellings, user bool) (T, bool) {
-	if v, ok := found(b, table); ok {
+	return lookupBy(b, inMap(table), spellings, user)
+}
+
+// inMap is a table's lookup of a bare id as it is written, for foundBy.
+func inMap[T any](table map[string]T) func(string) (T, bool) {
+	return func(b string) (T, bool) {
+		v, ok := table[b]
+		return v, ok
+	}
+}
+
+// lookupBy is lookupIn for a table read through get, which may be a rule
+// rather than a map (IsOneLike).
+func lookupBy[T any](b string, get func(string) (T, bool), spellings, user bool) (T, bool) {
+	if v, ok := foundBy(b, get); ok {
 		return v, true
 	}
 	if s, ok := userSame(b, user); ok {
-		if v, ok := lookupIn(s, table, true, false); ok {
+		if v, ok := lookupBy(s, get, true, false); ok {
 			return v, true
 		}
 	}
 	if r, _, ok := renamed(b); ok {
-		if v, ok := found(r, table); ok {
+		if v, ok := foundBy(r, get); ok {
 			return v, true
 		}
 	}
 	if n, ok := normalFor(b); spellings && ok {
-		return found(n, table)
+		return foundBy(n, get)
 	}
 	if t, ok := untagged(b); spellings && ok {
-		return lookupIn(t, table, true, user)
+		return lookupBy(t, get, true, user)
 	}
 	var zero T
 	return zero, false
@@ -1869,21 +2040,25 @@ func normalFor(b string) (string, bool) {
 // profile's without its geography, "gpt-5.4(high)" (CLIProxyAPI's level in
 // the id) as gpt-5.4, or "glm-5:free" (":batch", ":thinking") as glm-5.
 func found[T any](b string, table map[string]T) (T, bool) {
-	if v, ok := table[b]; ok {
+	return foundBy(b, inMap(table))
+}
+
+// foundBy is found for a table read through get.
+func foundBy[T any](b string, get func(string) (T, bool)) (T, bool) {
+	if v, ok := get(b); ok {
 		return v, true
 	}
 	if r, ok := unprofiled(b); ok {
-		return found(r, table)
+		return foundBy(r, get)
 	}
 	if i := strings.IndexByte(b, '('); i > 0 && strings.HasSuffix(b, ")") {
-		if v, ok := table[b[:i]]; ok {
+		if v, ok := get(b[:i]); ok {
 			return v, true
 		}
 		b = b[:i]
 	}
 	if i := strings.IndexByte(b, ':'); i > 0 {
-		v, ok := table[b[:i]]
-		return v, ok
+		return get(b[:i])
 	}
 	var zero T
 	return zero, false
@@ -2259,6 +2434,18 @@ func mostNamed(by map[string]int) string {
 	return best
 }
 
+// mostDated is the release date most providers give; a tie goes to the
+// earlier, the day the first of them served it.
+func mostDated(by map[string]int) string {
+	best, n := "", 0
+	for d, c := range by {
+		if c > n || c == n && d < best {
+			best, n = d, c
+		}
+	}
+	return best
+}
+
 // mostGiven is the size most providers give; a tie goes to the smaller,
 // which a prompt fits either way.
 func mostGiven(by map[int]int) int {
@@ -2398,10 +2585,14 @@ func DrawsID(id string) bool {
 // in chat with pictures: gpt-image, dall-e, imagen, flux, seedream… — not
 // gemini-*-image or gpt-5-image, which chat. iFlytek Loomy's Hy-Image
 // generators (Hy-Image-3.5-preview) draw on its images API too (#4913).
+// Z-Image draws on DashScope's native image API, not chat (#7834).
 func ImagesAPI(id string) bool {
 	id = strings.ToLower(id)
 	if FilmsID(id) || namesVideo(id) {
 		return false
+	}
+	if m := bareID(id); m == "z-image" || strings.HasPrefix(m, "z-image-") {
+		return true
 	}
 	for _, w := range []string{"gpt-image", "chatgpt-image", "dall-e", "imagen", "imagine", "qwen-image", "wanx", "wan2", "seedream", "cogview", "flux", "stable-diffusion", "sdxl", "kolors", "hidream", "sensenova-u1", "hy-image", "h3-image"} {
 		if strings.Contains(id, w) {
@@ -2507,7 +2698,20 @@ func WrongEndpoint(status int, body []byte) bool {
 			return true
 		}
 	}
-	return false
+	return APIRefused(status, body)
+}
+
+// APIRefused is a refusal of the API itself, whatever the model: sub2api
+// answers a key whose group isn't let dispatch Anthropic's Messages with
+// 403 {"type":"error","error":{"type":"permission_error","message":"This
+// group does not allow /v1/messages dispatch"}} (Sidrune AI, 11-20: every
+// Claude Code request of a China-region key). The key serves its models on
+// its other APIs; on this one it serves none of them.
+func APIRefused(status int, body []byte) bool {
+	if status < 400 || status >= 500 {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(Words(body))), "does not allow /v1/messages dispatch")
 }
 
 // NoChannel recognizes a relay (New API and its forks) answering 503 that no

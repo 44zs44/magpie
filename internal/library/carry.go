@@ -36,6 +36,9 @@ type Bundle struct {
 	// Commands are nil in a bundle from a magpie before slash commands,
 	// as Subagents are: Put keeps this computer's.
 	Commands *[]*Command `json:"commands,omitempty"`
+	// Rules are nil in a bundle from a magpie before rules, as Subagents
+	// are: Put keeps this computer's.
+	Rules *[]*Rule `json:"rules,omitempty"`
 	// Hooks are nil in a bundle from a magpie before they were carried,
 	// as Subagents are: Put keeps this computer's. Applied.Hooks, the
 	// entries magpie wrote into each agent here, stays out.
@@ -61,6 +64,16 @@ type Bundle struct {
 	// (plugin_carry.go). nil in a bundle from a magpie before they were
 	// carried: Put keeps this computer's then.
 	Plugins *[]*CarriedPlugin `json:"plugins,omitempty"`
+	// SkillGroups are the groups the user made of the skills (#791), in
+	// the order the page shows them. nil in a bundle from a magpie before
+	// they were carried (#8410): Put keeps this computer's then. Collect
+	// always sets it, empty too, so taking the last one out is carried.
+	SkillGroups *[]SkillGroup `json:"skillGroups,omitempty"`
+	// NoAgents says the Library was told by a magpie whose page shows no
+	// agent (a container, a NAS, gateway mode; Shared): its skills and
+	// prompts are ticked for none there, and a magpie that takes them
+	// gives one ticked for none to the agents a new one goes to (Borrow).
+	NoAgents bool `json:"noAgents,omitempty"`
 }
 
 // CarriedSkill is a skill with its folder's files.
@@ -120,11 +133,13 @@ func Collect() (*Bundle, error) {
 	}
 	b := &Bundle{Instructions: l.Instructions, Texts: map[string]string{}, Extra: extras(), MCP: []*Server{}, Skills: []*CarriedSkill{}, Icons: l.Icons}
 	b.Instructions.Agents = orNone(b.Instructions.Agents)
+	b.Instructions.Active = l.firstOn()
 	// a set's own file is this computer's: its text goes, where it is
 	// doesn't
 	b.Instructions.Sets = slices.Clone(b.Instructions.Sets)
 	for i := range b.Instructions.Sets {
 		b.Instructions.Sets[i].File = ""
+		b.Instructions.Sets[i].Agents = slices.Clone(b.Instructions.Sets[i].Agents)
 	}
 	for _, s := range l.sets() {
 		if text := setText(l.textPath(s.ID)); text != "" {
@@ -146,6 +161,7 @@ func Collect() (*Bundle, error) {
 		// magpie's own by name, each computer's own binary; a server
 		// started its own way here goes with the synced start (mcp_here.go)
 		c := *carried(carriedStart(s))
+		c.OwnIcon = "" // its picture is this computer's (server_icon.go)
 		c.Agents = orNone(slices.Sorted(slices.Values(s.Agents)))
 		b.MCP = append(b.MCP, &c)
 	}
@@ -207,6 +223,7 @@ func Collect() (*Bundle, error) {
 		c.Skills, c.MCP = slices.Sorted(slices.Values(s.Skills)), slices.Sorted(slices.Values(s.MCP))
 		c.Agents = orNone(slices.Sorted(slices.Values(s.Agents)))
 		c.From = s.From.clone()
+		c.File, c.FileHash = "", "" // this computer's
 		subs = append(subs, &c)
 	}
 	b.Subagents = &subs
@@ -218,6 +235,14 @@ func Collect() (*Bundle, error) {
 		cmds = append(cmds, &x)
 	}
 	b.Commands = &cmds
+	rules := []*Rule{}
+	for _, r := range sorted(l.Rules, func(r *Rule) string { return r.Name }) {
+		x := *r
+		x.Paths = slices.Clone(r.Paths)
+		x.Agents = orNone(slices.Sorted(slices.Values(r.Agents)))
+		rules = append(rules, &x)
+	}
+	b.Rules = &rules
 	hooks := []*Hook{}
 	for _, h := range sorted(l.Hooks, func(h *Hook) string { return h.Name }) {
 		if l.ownedPart(h.Bundle) {
@@ -235,6 +260,10 @@ func Collect() (*Bundle, error) {
 		envs = append(envs, &c)
 	}
 	b.Env = &envs
+	// in the library's own order, the page's: the same library carries
+	// the same list
+	groups := l.skillGroups()
+	b.SkillGroups = &groups
 	b.Bili = carriedBili()
 	b.ClaudePlugins = carriedClaudePlugins()
 	return b, nil
@@ -251,9 +280,10 @@ func orNone(xs []string) []string {
 	return xs
 }
 
-// readSkills is each skill folder's files. Links in it, .git and what
-// isn't a plain file stay out. What goes is chosen smallest first across
-// every skill, so the text of them all comes before any big file.
+// readSkills is each skill folder's files, without installed dependencies,
+// bytecode, links, .git or non-plain files
+// Lock files stay so another computer can rebuild the dependencies
+// What goes is chosen smallest first across every skill
 func readSkills(dirs []string) []*CarriedSkill { return readSkillsMax(dirs, maxCarried, maxCarriedAll) }
 
 // readSkillsMax is readSkills with a file's and the whole's budget given.
@@ -270,6 +300,12 @@ func readSkillsMax(dirs []string, perFile, all int64) []*CarriedSkill {
 		out[i] = &CarriedSkill{Files: map[string][]byte{}}
 		filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
+				return nil
+			}
+			if p != dir && fromInstall(d.Name(), d.IsDir(), false) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			if d.IsDir() {
@@ -329,7 +365,7 @@ func readSkillsMax(dirs []string, perFile, all int64) []*CarriedSkill {
 // that isn't one, a file's path that climbs out of its skill.
 func (b *Bundle) check() error {
 	for _, s := range b.Instructions.Sets {
-		if err := checkName("set", s.ID); err != nil {
+		if err := checkSet(s.ID); err != nil {
 			return err
 		}
 	}
@@ -401,6 +437,22 @@ func (b *Bundle) check() error {
 				return fmt.Errorf("the slash command %s twice", c.Name)
 			}
 			seen[c.Name] = true
+		}
+	}
+	if b.Rules != nil {
+		seen := map[string]bool{}
+		for _, r := range *b.Rules {
+			if r == nil {
+				return fmt.Errorf("an empty rule")
+			}
+			// the agents are left as they come, as a subagent's are
+			if !commandNameRe.MatchString(r.Name) {
+				return fmt.Errorf("the rule name %q", r.Name)
+			}
+			if seen[r.Name] {
+				return fmt.Errorf("the rule %s twice", r.Name)
+			}
+			seen[r.Name] = true
 		}
 	}
 	if b.Env != nil {
@@ -590,6 +642,7 @@ func filled(m, have map[string]string, secret func(string) bool) map[string]stri
 // replace the ones here too, unless b is from a magpie that didn't carry
 // them.
 func Put(b *Bundle) (*Result, error) {
+	b = b.withSetIDs()
 	if err := b.check(); err != nil {
 		return nil, err
 	}
@@ -773,7 +826,13 @@ func Put(b *Bundle) (*Result, error) {
 			}
 		}
 		l.Instructions = Instructions{Agents: slices.Sorted(slices.Values(orNone(b.Instructions.Agents))),
-			Sets: slices.Clone(b.Instructions.Sets), Active: b.Instructions.Active}
+			Sets: slices.Clone(b.Instructions.Sets), Active: b.Instructions.Active, Each: b.Instructions.Each}
+		for i := range l.Instructions.Sets {
+			l.Instructions.Sets[i].Agents = slices.Clone(l.Instructions.Sets[i].Agents)
+		}
+		// a bundle from a magpie before each set had a switch: its Active
+		// set is the one on, for every agent, as it was there
+		l.Instructions.each()
 		for i := range l.Instructions.Sets {
 			s := &l.Instructions.Sets[i]
 			s.File = files[s.ID]
@@ -794,7 +853,17 @@ func Put(b *Bundle) (*Result, error) {
 				c := *s
 				c.Skills, c.MCP, c.Agents = slices.Clone(s.Skills), slices.Clone(s.MCP), slices.Clone(orNone(s.Agents))
 				c.From = s.From.clone()
+				// the file it is kept in here stays this computer's
+				c.File, c.FileHash = "", ""
+				if here := l.subagent(s.Name); here != nil {
+					c.File, c.FileHash = here.File, here.FileHash
+				}
 				subs = append(subs, &c)
+			}
+			for _, s := range l.Subagents {
+				if !slices.ContainsFunc(subs, func(c *Subagent) bool { return c.Name == s.Name }) {
+					dropSubagentFile(s)
+				}
 			}
 			l.Subagents = subs
 		}
@@ -813,6 +882,16 @@ func Put(b *Bundle) (*Result, error) {
 				cmds = append(cmds, &x)
 			}
 			l.Commands = cmds
+		}
+		// rules the same way: Applied.Rules decides
+		if b.Rules != nil {
+			rules := []*Rule{}
+			for _, r := range *b.Rules {
+				x := *r
+				x.Paths, x.Agents = slices.Clone(r.Paths), slices.Clone(orNone(r.Agents))
+				rules = append(rules, &x)
+			}
+			l.Rules = rules
 		}
 		// the same for hooks: Applied.Hooks decides, entry by entry,
 		// what magpie takes out of each agent's file here
@@ -839,6 +918,11 @@ func Put(b *Bundle) (*Result, error) {
 		if b.Plugins != nil {
 			fetch, gone, plProblems = l.putPlugins(*b.Plugins, stage)
 		}
+		// after the skills and plugins are in: a group keeps only the
+		// skills there are here
+		if b.SkillGroups != nil {
+			l.putSkillGroups(*b.SkillGroups)
+		}
 		if b.Bili != nil {
 			wrote, err := putBili(*b.Bili, kept)
 			if err != nil {
@@ -864,6 +948,13 @@ func Put(b *Bundle) (*Result, error) {
 		res.Problems = append(res.Problems, skProblems...)
 		fetchPlugins(fetch, res)
 		fetchSkills(fetchS, res)
+		// a plugin fetched from its source brings its skills only now,
+		// and installing it kept the groups as they were without them
+		if b.SkillGroups != nil && len(fetch) > 0 {
+			if err := regroupFetched(*b.SkillGroups); err != nil {
+				res.Problems = append(res.Problems, Problem{What: "skill groups", Error: err.Error()})
+			}
+		}
 	}
 	return res, err
 }

@@ -63,7 +63,15 @@ func (g Group) IsFast(id string) bool {
 // (#1615): it is sent service_tier "priority" there, as Codex's own Fast
 // already is (#1234), and one that turns the field away is asked again
 // without it and not sent it again (the gateway's optional fields).
+//
+// A model the user said serves Fast (FastOffered, #8107) has it too,
+// whatever its vendor's list says.
 func CanFast(p Provider, model string) bool {
+	return FastOffered(p, model) || listedFast(p, model)
+}
+
+// listedFast is CanFast by what magpie knows of the vendor alone.
+func listedFast(p Provider, model string) bool {
 	if p.IsPlugin() {
 		pp, ok := PluginOf(p.ID)
 		if !ok {
@@ -106,6 +114,10 @@ func CanFast(p Provider, model string) bool {
 		switch p.Account.Agent {
 		case "codex":
 			return strings.HasPrefix(model, "gpt-")
+		case ChatGPTAPIID:
+			// OpenAI's API, where its list for the sign-in says so: the
+			// same "priority" Codex's /fast asks for (#7493)
+			return slices.Contains(siwcTiers(model), "priority")
 		case "cursor":
 			if strings.HasSuffix(model, "-fast") {
 				return false
@@ -147,8 +159,13 @@ func RemoteTiers(p Provider, model string) []string {
 // provider may serve it (#1615): a GPT model on a provider they added by
 // its address, on an OpenAI API, which magpie can't tell serves priority
 // and asks for it all the same when the user switches it fast. Not where
-// CanFast knows the vendor's (OpenAI's own API).
+// CanFast knows the vendor's (OpenAI's own API). A model the user said
+// serves Fast (FastOffered) is asked for it so too, on a preset's
+// provider as well, and on OpenAI's own API.
 func OwnFast(p Provider, model string) bool {
+	if FastOffered(p, model) {
+		return true
+	}
 	if !p.AddedByAddress() || p.IsBedrock() || HostOf(p.Responses) == "api.openai.com" {
 		return false
 	}
@@ -183,6 +200,24 @@ var (
 // (2026-11-09, $16/$80 per Mtok; Claude Code 2.1.321 offers it on Fable
 // 5.2 and Mythos 5.2); Fable 5.1 and before never had it.
 var claudeFastModels = []string{"claude-opus-4-8", "claude-opus-5", "claude-opus-5-5", "claude-fable-5-2"}
+
+// openAIUltraModels are the models OpenAI's API serves at service_tier
+// "ultrafast" (OoopsHh on X): GPT-6.2 Astra, GPT-6.2 Sol, GPT-6 Astra and
+// GPT-6.1 Sol, as its Ultrafast mode guide names them
+// (developers.openai.com/api/docs/guides/ultrafast-mode), on its Responses
+// API alone: on 11-18 api.openai.com's /v1/responses took the tier for these
+// four and turned it away ("Invalid service_tier argument") for GPT-6 Sol
+// and GPT-6.1 Terra, and /v1/chat/completions turned it away for all.
+var openAIUltraModels = []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"}
+
+// openAIDated is a dated snapshot's suffix: gpt-6-astra-2026-09-14.
+var openAIDated = lazyre.New(`-(\d{4}-\d{2}-\d{2}|\d{8})$`)
+
+// OpenAIUltra reports whether OpenAI's API serves model, or a dated
+// snapshot of it, at service_tier "ultrafast".
+func OpenAIUltra(model string) bool {
+	return slices.Contains(openAIUltraModels, openAIDated.ReplaceAllString(modelSlug(model), ""))
+}
 
 // ClaudeFast reports whether a Claude model has fast mode.
 func ClaudeFast(model string) bool {
@@ -274,6 +309,9 @@ func (g *Group) RenameMember(from, to string) {
 	}
 	if g.Pick == from {
 		g.Pick = to
+	}
+	if g.Review == from {
+		g.Review = to
 	}
 	for i, f := range g.Fast {
 		if f == from {

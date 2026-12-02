@@ -113,12 +113,15 @@ type updater struct {
 	autoRestart func() bool
 	autoSkip    string
 	waitAsked   bool // the restart waiting was a click's
+	waitNow     bool // and its Restart now: a busy gateway isn't waited for
 	// installed: this process put an update in (install), and is leaving
 	// for it; followed: it is restarting into one another magpie put in
 	// (restartBeside). Either way what is on disk is no longer another's
 	// for followReplaced to restart into.
 	installed bool
 	followed  bool
+	// installRequests lets every window see a click still handled elsewhere.
+	installRequests int
 }
 
 type updateJSON struct {
@@ -138,7 +141,15 @@ type updateJSON struct {
 	// magpie and updates it (pacman's magpie-bin from the AUR, say), and
 	// the command that does
 	Packaged *packagedJSON `json:"packaged,omitempty"`
-	Retry    bool          `json:"retry,omitempty"` // error: a click downloads it again
+	// available, stuck "container": the image of the version out, its
+	// own tag (update.Image)
+	Image string `json:"image,omitempty"`
+	// available in a container with an update webhook set (Settings'
+	// UpdateHook): Update asks it to update the container, so Stuck and
+	// URL are left out (the header's Update asks it, not the release
+	// page), and Hook says where it goes and how the last ask went
+	Hook  *hookJSON `json:"hook,omitempty"`
+	Retry bool      `json:"retry,omitempty"` // error: a click downloads it again
 	// error: the download failed through this mirror (Settings' UpdateMirror),
 	// and GitHub itself may do (#893)
 	Mirror string `json:"mirror,omitempty"`
@@ -152,7 +163,13 @@ type updateJSON struct {
 	// isn't the newest
 	Channel string `json:"channel,omitempty"`
 	Newest  string `json:"newest,omitempty"`
-	Done    int64  `json:"done,omitempty"` // downloading: bytes so far
+	// Ahead: latest on Stable or Daily, this version is newer than the
+	// channel's (Latest). Nothing is installed until the channel passes
+	// it, and "up to date on Daily" read as an update that never came
+	// (realfxw on X: 0.1.4445 on Daily, whose pick was 0.1.4395, restarted
+	// again and again)
+	Ahead bool  `json:"ahead,omitempty"`
+	Done  int64 `json:"done,omitempty"` // downloading: bytes so far
 	// downloading: the step under way, "" before the first
 	// (update.StepDownload, StepRetry, StepVerify, StepUnpack,
 	// StepSignature), and how fast the bytes came over the last seconds,
@@ -183,6 +200,8 @@ type updateJSON struct {
 	// Using, a restart by itself waits for the user to stop using a
 	// window (inUseAt)
 	Using bool `json:"using,omitempty"`
+	// Updating is a click still handled or downloading, shared by all windows.
+	Updating bool `json:"updating,omitempty"`
 }
 
 var updates = &updater{}
@@ -205,6 +224,8 @@ func (u *updater) start() {
 	go u.followReplaced(backendCtx)                     // the app's or magpie web's update (visamzh on X)
 	if u.bundle != "" {
 		go update.ForgetOldStaging(u.bundle) // #3965
+		// the app the last update replaced, once nothing runs from it
+		go update.KeepRetiredClear(backendCtx, u.bundle)
 	}
 	go func() {
 		time.Sleep(5 * time.Second) // let the app settle first
@@ -262,6 +283,16 @@ var (
 // only ever offered the release page. The app's own binary copied out of
 // its .app isn't replaced by the terminal build.
 func (u *updater) place(goos string, gui bool) {
+	// a package's copy is its manager's to update, an app in Nix's store
+	// as much as a binary: the bundle's own check would say "read-only"
+	// and send the user to move it to Applications
+	if exe, err := executable(); err == nil {
+		if p := packagedBy(exe); p != nil {
+			u.exeDir = filepath.Dir(exe)
+			u.stuck, u.packaged = "package", p
+			return
+		}
+	}
 	if b := bundleOf(); b != "" {
 		if u.stuck = update.Stuck(b); u.stuck == "" {
 			u.bundle = b
@@ -794,6 +825,7 @@ func (u *updater) json() updateJSON { return u.jsonIn("") }
 // once a minute; the page's next look has them.
 func (u *updater) jsonIn(lang string) updateJSON {
 	busy, handover := restartBusy(), handsOver()
+	hook := update.UpdateHook() // settings.json is read outside u.mu
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if lang != "" {
@@ -803,11 +835,13 @@ func (u *updater) jsonIn(lang string) updateJSON {
 			go u.relang(u.latest.Version, lang)
 		}
 	}
-	j := updateJSON{State: u.state, Current: Version, Run: runStarted, Error: u.err, Retry: u.retry}
+	j := updateJSON{State: u.state, Current: Version, Run: runStarted, Error: u.err, Retry: u.retry,
+		Updating: u.installRequests > 0 || u.fetch && (u.state == "checking" || u.state == "downloading")}
 	if u.channel != "" && u.latest != nil {
 		j.Channel = u.channel
 		if u.state == "latest" {
 			j.Newest = u.newest
+			j.Ahead = update.Newer(Version, u.latest.Version)
 		}
 	}
 	if u.latestStale() {
@@ -816,13 +850,18 @@ func (u *updater) jsonIn(lang string) updateJSON {
 	if u.state == "error" {
 		j.Mirror, j.Network = u.mirror, u.network
 	}
-	if u.state == "checking" && u.staged != "" {
-		j.State = "ready" // what was downloaded can still be restarted into
+	if u.state == "checking" && u.staged != "" && !(u.waiting && u.waitAsked) {
+		// what was downloaded can still be restarted into; not when a
+		// click's restart waits on this check, which the page shows
+		j.State = "ready"
 	}
 	if u.state == "available" {
 		j.Stuck = u.stuck
 		if u.stuck == "not-writable" {
 			j.StuckDir = u.exeDir
+		}
+		if u.stuck == "container" && u.latest != nil {
+			j.Image = update.Image(u.latest.Version)
 		}
 		if u.stuck == "package" && u.packaged != nil {
 			j.Packaged = &packagedJSON{Manager: u.packaged.Name(), Package: u.packaged.Package, Command: u.packaged.Command()}
@@ -846,7 +885,7 @@ func (u *updater) jsonIn(lang string) updateJSON {
 	}
 	if j.State == "ready" || u.waiting {
 		j.Waiting, j.GaveUp = u.waiting, u.gaveUp && !u.waiting
-		j.Using = u.waiting && !u.waitAsked && inUseAt(time.Now())
+		j.Using = u.waiting && !u.waitAsked && (inUseAt(time.Now()) || fullHeld.Load())
 		j.Handover = handover
 		if busy.Any() {
 			j.Busy = &busy
@@ -855,6 +894,33 @@ func (u *updater) jsonIn(lang string) updateJSON {
 	if u.latest != nil {
 		// the notes without their download links: magpie downloads it itself
 		j.Latest, j.Notes, j.URL = u.latest.Version, update.StripInstall(u.latest.Notes), u.latest.URL
+	}
+	if u.state == "available" && u.stuck == "container" && hook.On() {
+		j.Hook, j.Stuck, j.URL = hookIn(hook, j.Latest), "", ""
+	}
+	return j
+}
+
+// hookJSON is the update webhook as the pages see it: its host, never its
+// path, query or token, and its last ask for the version out (update.HookNow).
+type hookJSON struct {
+	Host string `json:"host"`
+	// State: "sending", "sent" or "error", "" before an ask for latest
+	State string `json:"state,omitempty"`
+	// error: the HTTP status it answered (Code), or no answer in time
+	// (Timeout), or why it couldn't be reached (Detail)
+	Code    int    `json:"code,omitempty"`
+	Timeout bool   `json:"timeout,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+}
+
+func hookIn(h update.Hook, latest string) *hookJSON {
+	j := &hookJSON{Host: h.Host()}
+	if st := update.HookNow(); st.Version == latest {
+		j.State = st.State
+		if e := st.Err; e != nil {
+			j.Code, j.Timeout, j.Detail = e.Code, e.Timeout, e.Detail
+		}
 	}
 	return j
 }
@@ -1008,26 +1074,43 @@ func updateRoutes(mux *http.ServeMux, w Windows) {
 			writeJSON(rw, updates.json())
 			return
 		}
+		u := updates
+		u.mu.Lock()
+		u.installRequests++
+		u.mu.Unlock()
+		defer func() {
+			u.mu.Lock()
+			u.installRequests--
+			u.mu.Unlock()
+		}()
+		restart := func() bool {
+			if restartFrom(w, in.View) {
+				go leave(w.Quit)
+				return true
+			}
+			return false
+		}
 		if updates.json().State == "ready" {
 			if in.When != "now" && !updates.idle() {
-				updates.waitIdle(func() bool {
-					if restartFrom(w, in.View) {
-						go leave(w.Quit)
-						return true
-					}
-					return false
-				}, true)
+				updates.waitIdle(restart, true)
 				writeJSON(rw, updates.json())
 				return
 			}
 			updates.cancelWait()
 			updates.recheck(true)
-			if updates.asking() {
-				// the feed hasn't answered yet: the page reads again and
-				// restarts once it has, into the newest
-				j := updates.json()
-				j.State = "checking"
-				writeJSON(rw, j)
+			if st := updates.json().State; updates.asking() || st == "downloading" {
+				// the feed hasn't answered yet, or named a newer version,
+				// downloading now: the restart is still the click's, made
+				// here once it is in, into the newest. The page used to
+				// be told only "checking", and Settings' row read again,
+				// found the download waiting and offered Restart to update
+				// as before: the click did nothing (canlee886 on X, a slow
+				// feed); a second one restarted.
+				updates.waitIdle(restart, true)
+				updates.mu.Lock()
+				updates.waitNow = in.When == "now"
+				updates.mu.Unlock()
+				writeJSON(rw, updates.json())
 				return
 			}
 		}
@@ -1042,6 +1125,17 @@ func updateRoutes(mux *http.ServeMux, w Windows) {
 			// a click: the download is asked for, whatever Settings'
 			// NoAutoDownload says (#2296)
 			updates.download()
+		case j.State == "available" && j.Hook != nil:
+			// in a container, the update webhook pulls the newest's image
+			// (Sunwuyuan on Discord); a check over a minute old is made
+			// again first, as for the release page below
+			if updates.askedOver(time.Minute) {
+				updates.recheck(true)
+				if j = updates.json(); j.Hook == nil {
+					break
+				}
+			}
+			update.FireHook(update.UpdateHook(), j.Latest, Version, true)
 		case j.State == "available" && j.Stuck == "package":
 			// the package manager updates it: the release page's download
 			// isn't for this install
@@ -1084,18 +1178,49 @@ func restartToUpdate(web, window bool, view string) bool {
 
 // restartBySelf is the restart nobody clicked (Settings' AutoRestart,
 // `magpie update` in a terminal, a Remote magpie's ask, another copy
-// replacing this one's binary): the new version comes back in the tray
-// alone, the window left closed even when it was up (eating_dream on X:
-// every half hour's update put the window back over what they were
-// doing). It came back as it was before (#2096), minimised if it was
-// (#3495); the user opens it from the tray when they want it.
-func restartBySelf() bool { return restartInto(false, false, "", true) }
+// replacing this one's binary). The new version comes back as the user
+// left this one: its main window open again if it was (StringKe on X: after
+// an update only the menu bar icon was left), where and at the size it
+// was, maximised if it was (placeMain), and behind the app the user is in,
+// taking no focus (showQuietly), so it isn't put back over what they were
+// doing (eating_dream on X); closed, the tray alone. open and minimised
+// are the main window as it is now (mainAsLeft); bySelfWindow says what
+// each system brings back.
+func restartBySelf(open, minimised bool) bool {
+	window, asMinimised := bySelfWindow(runtime.GOOS, open, minimised)
+	return restartAs(false, window, "", true, asMinimised)
+}
+
+// bySelfWindow is what a restart by itself on goos asks the new version
+// for: the window (window) and whether it goes back minimised. An open
+// window is opened again. A minimised one goes back onto the taskbar on
+// Windows, which can put it there without showing it (#3495); the Mac and
+// Linux would have to show it to minimise it, so it stays closed there
+// (#5926). On Linux nothing comes back: its quiet show still asks for
+// focus (#6634), which is what eating_dream's restart did.
+func bySelfWindow(goos string, open, minimised bool) (window, asMinimised bool) {
+	switch {
+	case goos == "linux":
+		return false, false
+	case open:
+		return true, false
+	case minimised && goos == "windows":
+		return true, true
+	}
+	return false, false
+}
 
 // restartInto is restartToUpdate; bySelf, a restart nobody clicked, and
 // the Mac's new one too opens only its menu bar icon when no window is
 // asked for. The new one, by itself, also takes no focus
 // (quiet_restart.go).
 func restartInto(web, window bool, view string, bySelf bool) bool {
+	return restartAs(web, window, view, bySelf, false)
+}
+
+// restartAs is restartInto with the window, by itself, asked for
+// minimised (bySelfWindow).
+func restartAs(web, window bool, view string, bySelf, minimised bool) bool {
 	if pending.Load() != nil {
 		return false // a handover under way restarts already
 	}
@@ -1111,7 +1236,7 @@ func restartInto(web, window bool, view string, bySelf bool) bool {
 	}
 	updatedInApp(version) // its first start leaves the notes to Settings (#525)
 	if bySelf && !web {
-		markQuietRestart() // it comes back without taking focus
+		markQuietRestart(window && minimised) // it comes back without taking focus
 	} else {
 		unmarkQuietRestart() // one asked for comes to the front
 	}
@@ -1146,8 +1271,23 @@ func restartInto(web, window bool, view string, bySelf bool) bool {
 	}
 	if err != nil {
 		log.Println("update:", err)
+		notRestarted(err)
+		return false
 	}
+	restartArranged.Store(true)
 	return true
+}
+
+// notRestarted is a restart whose new version is in place but nothing
+// started it: quitting now would leave no magpie running at all
+// (ShipInSand on X: it "often disappears by itself"). This one runs on and
+// says so.
+func notRestarted(err error) {
+	os.Remove(filepath.Join(settings.Dir(), updatedInAppFile))
+	unmarkQuietRestart()
+	updates.mu.Lock()
+	updates.err = "the new version is installed but couldn't be started (" + err.Error() + "): quit magpie and open it again"
+	updates.mu.Unlock()
 }
 
 // mainShown says whether the app's window is up, for a restart asked for

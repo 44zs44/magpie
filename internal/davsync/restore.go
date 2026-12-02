@@ -102,17 +102,19 @@ func Restore(ctx context.Context) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		here := withHere(nil, hereOf(c, local)) // an agent's picks kept here are no change
+		// an agent's picks kept here are no change, nor are the providers'
+		// settings kept here
+		here := withSettings(withHere(nil, hereOf(c, local)), c.ProviderSettingsHere)
 		L, R := hashesOwn(local, here), hashesOwn(remote, here)
-		for _, p := range Parts {
-			if L[p] == R[p] || !c.syncs(p) || (p == "library" && remote.Library == nil) {
+		for _, p := range c.parts() {
+			if L[p] == R[p] || !c.syncs(p) || (p == "library" && remote.Library == nil) || (p == agentFilesPart && remote.AgentFiles == nil) {
 				continue
 			}
 			brought = append(brought, p)
 		}
 		st := loadState()
 		if st.Key != stateKey(c) {
-			st = state{Key: stateKey(c), Brought: st.Brought, Replaced: st.Replaced, Own: st.Own, Here: st.Here}
+			st = state{Key: stateKey(c), Brought: st.Brought, Replaced: st.Replaced, Own: st.Own, Here: st.Here, Settings: st.Settings}
 		}
 		if len(brought) > 0 {
 			kept, err := keepHere(c)
@@ -131,7 +133,7 @@ func Restore(ctx context.Context) ([]string, error) {
 					}
 					continue
 				}
-				if err := bring(remote, p); err != nil {
+				if err := bring(remote, p, here); err != nil {
 					return fmt.Errorf("bringing in the %s: %w", p, err)
 				}
 			}
@@ -155,8 +157,8 @@ func Restore(ctx context.Context) ([]string, error) {
 		}
 		// as a sync that brought them in leaves it: the next one has
 		// nothing to push back
-		st.Here = hereOf(c, local)
-		own := withHere(st.Own, st.Here)
+		st.Here, st.Settings = hereOf(c, local), c.ProviderSettingsHere
+		own := withSettings(withHere(st.Own, st.Here), st.Settings)
 		st.Local, st.Remote, st.Sum, st.Server = hashesOwn(local, own), hashesOwn(remote, own), sum(data), ver
 		st.Blind = nil // what is here now is what the server has
 		remember(data)
@@ -237,13 +239,14 @@ func Upload(ctx context.Context) error {
 		}
 		st := loadState()
 		if st.Key != stateKey(c) {
-			st = state{Key: stateKey(c), Brought: st.Brought, Replaced: st.Replaced, Own: st.Own, Here: st.Here}
+			st = state{Key: stateKey(c), Brought: st.Brought, Replaced: st.Replaced, Own: st.Own, Here: st.Here, Settings: st.Settings}
 		}
 		// as the first sync to an empty server leaves it
-		st.Here = hereOf(c, local)
-		own := withHere(st.Own, st.Here)
+		st.Here, st.Settings = hereOf(c, local), c.ProviderSettingsHere
+		own := withSettings(withHere(st.Own, st.Here), st.Settings)
 		st.Local, st.Remote, st.Sum, st.Server = hashesOwn(local, own), hashesOwn(b, own), sum(sealed), v
-		st.Blind = nil // it replaced what wasn't a backup: nothing to merge again
+		st.Blind = nil   // it replaced what wasn't a backup: nothing to merge again
+		st.ended(ctx, d) // and no write of this computer's is under way
 		remember(sealed)
 		st.Last, st.Error, st.File = time.Now(), "", nil
 		saveState(st)
@@ -277,11 +280,12 @@ func Undo() ([]string, error) {
 			return err
 		}
 		L, K := hashes(local), hashes(kept)
-		for _, p := range Parts {
-			if L[p] == K[p] || !c.syncs(p) || (p == "library" && kept.Library == nil) {
+		for _, p := range c.parts() {
+			if L[p] == K[p] || !c.syncs(p) || (p == "library" && kept.Library == nil) || (p == agentFilesPart && kept.AgentFiles == nil) {
 				continue
 			}
-			if err := bring(kept, p); err != nil {
+			// what was here before the Restore, picks and all
+			if err := bring(kept, p, nil); err != nil {
 				return fmt.Errorf("bringing back the %s: %w", p, err)
 			}
 			back = append(back, p)
@@ -309,14 +313,17 @@ func (c Config) syncs(part string) bool {
 		return c.library()
 	case "memory":
 		return c.memoryOn()
+	case agentFilesPart:
+		return c.AgentFiles
 	}
 	return true
 }
 
-// Synced is the parts c syncs, in Parts' order, memory last.
+// Synced is the parts c syncs, in Parts' order, memory and the agents'
+// own settings last.
 func (c Config) Synced() []string {
 	var out []string
-	for _, p := range append(slices.Clone(Parts), "memory") {
+	for _, p := range append(slices.Clone(Parts), "memory", agentFilesPart) {
 		if c.syncs(p) {
 			out = append(out, p)
 		}
