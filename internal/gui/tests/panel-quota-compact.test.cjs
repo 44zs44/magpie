@@ -17,11 +17,11 @@ const { chromium, webkit } = require("playwright");
 const assets = process.env.MAGPIE_QUOTA_ASSETS || path.resolve(__dirname, "../assets");
 const iso = (n) => new Date(n).toISOString();
 const words = {
-  en: { minimal: "Minimal", h: "in 2h", d: "in 3d", label: "Refresh this card" },
-  zh: { minimal: "极简", h: "2 小时后", d: "3 天后", label: "刷新这张卡片" },
-  "zh-TW": { minimal: "極簡", h: "2 小時後", d: "3 天后", label: "重新整理這張卡片" },
-  ja: { minimal: "シンプル", h: "2 時間後", d: "3 日後", label: "このカードを更新" },
-  de: { minimal: "Minimal", h: "in 2 Std.", d: "in 3 T.", label: "Diese Karte aktualisieren" },
+  en: { minimal: "Minimal", detailed: "Detailed", toMin: "Show each window on one line", toFull: "Show the details of each window", h: "in 2h", d: "in 3d", label: "Refresh this card" },
+  zh: { minimal: "极简", detailed: "详细", toMin: "每个额度窗口一行显示", toFull: "显示每个额度窗口的详细信息", h: "2 小时后", d: "3 天后", label: "刷新这张卡片" },
+  "zh-TW": { minimal: "極簡", detailed: "詳細", toMin: "每個額度時段一行顯示", toFull: "顯示每個額度時段的詳細資訊", h: "2 小時後", d: "3 天後", label: "重新整理這張卡片" },
+  ja: { minimal: "シンプル", detailed: "詳細", toMin: "各ウィンドウを1行で表示", toFull: "各ウィンドウの詳細を表示", h: "2 時間後", d: "3 日後", label: "このカードを更新" },
+  de: { minimal: "Minimal", detailed: "Ausführlich", toMin: "Jedes Zeitfenster in einer Zeile zeigen", toFull: "Jedes Zeitfenster ausführlich zeigen", h: "in 2 Std.", d: "in 3 T.", label: "Diese Karte aktualisieren" },
 };
 function fixtures() {
   const now = Date.now(), H = 3600000;
@@ -72,13 +72,13 @@ function serve(lang, theme, data) {
     catch { await route.fulfill({ status: 404, body: "" }); }
   };
 }
-async function open(t, engine, lang, width, theme = "light") {
+async function open(t, engine, lang, width, theme = "light", more = []) {
   const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: 720 }, reducedMotion: "reduce", colorScheme: theme });
   page.setDefaultTimeout(5000);
   page.setDefaultNavigationTimeout(60000);
-  const errors = [], data = { quotas: fixtures(), posts: [] };
+  const errors = [], data = { quotas: [...fixtures(), ...more], posts: [] };
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", serve(lang, theme, data));
   await page.goto("http://magpie.test/?mode=panel");
@@ -107,18 +107,26 @@ const lines = (page, card) => page.locator(card).evaluate((c) => [...c.querySele
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const [lang, w] of Object.entries(words)) {
     for (const width of [440, 360]) {
-      test(`${engine} ${lang} ${width}px: Minimal is off until its pill, then a line a window, kept across a reload`, async (t) => {
+      test(`${engine} ${lang} ${width}px: Minimal is off until its pill, which names the way drawn now, then a line a window, kept across a reload`, async (t) => {
         const { page, data, errors } = await open(t, engine, lang, width);
         const pill = page.locator("#panelQuota .pq-foot .pq-compact");
         await pill.waitFor();
-        // off: the cards in full, as before
-        assert.equal(await pill.textContent(), w.minimal);
-        assert.equal(await pill.getAttribute("aria-pressed"), "false");
+        // off: the cards in full, as before. The pill names the way they
+        // are drawn now and its tip what a click does (zyh6036 on X: grey
+        // or black text alone didn't say which was on)
+        assert.equal(await pill.textContent(), w.detailed);
+        assert.equal(await pill.getAttribute("title"), w.toMin);
+        assert.equal(await pill.getAttribute("aria-pressed"), null, "its name changes, so it is no pressed toggle");
+        const fits = () => page.locator("#panelQuota .pq-foot").evaluate((f) => f.scrollWidth <= f.clientWidth + 1 && [...f.children].every((c) => c.scrollWidth <= c.clientWidth + 1 && c.getBoundingClientRect().height <= 22));
+        assert.ok(await fits(), "the foot holds the pill's longer name on one line");
         assert.equal(await page.locator(".pq-compact-card").count(), 0, "off by default");
         assert.ok(await page.locator(`${CLAUDE} .pq-dial`).count() > 0, "off, the card has its rings");
 
         await pill.click();
-        assert.equal(await pill.getAttribute("aria-pressed"), "true");
+        await page.locator(`${CLAUDE}.pq-compact-card`).waitFor();
+        assert.equal(await pill.textContent(), w.minimal);
+        assert.equal(await pill.getAttribute("title"), w.toFull);
+        assert.ok(await fits(), "the foot holds the pill's name on one line");
         assert.ok(await pill.evaluate((b) => b === document.activeElement), "the pill keeps the focus through the redraw");
         await page.locator(`${CLAUDE}.pq-compact-card`).waitFor();
         assert.equal(await page.locator("#panelQuota .pq-dial, #panelQuota .pq-rings").count(), 0, "no rings");
@@ -178,10 +186,83 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.locator("#panelQuota .pq-compact").click();
         await page.locator(`${CLAUDE} .pq-dial`).first().waitFor();
         assert.equal(await page.locator(".pq-compact-card").count(), 0);
+        assert.equal(await pill.textContent(), w.detailed);
         assert.equal(await page.evaluate(() => localStorage.getItem("magpie.panelCompact")), "false");
         assert.deepEqual(errors, []);
       });
     }
+  }
+}
+
+// a window at 0 used tells its reset as the full card does, a month's
+// on a date of its own; one not started does not: a ChatGPT window starts
+// at the first request, and till then its reset is a whole window from
+// the reading, moving on with each one (Axel Burks on Discord: Minimal
+// left every reset at 0 used out)
+function unused() {
+  const now = Date.now(), H = 3600000, read = now - 60000;
+  return [
+    { provider: "copilot", name: "GitHub Copilot", user: "c@example.com", plan: "Pro", readAt: iso(now), windows: [
+      { name: "Month", used: 0, period: 30 * 24 * 3600, startsAt: iso(now - 27 * 24 * H), resetsAt: iso(now + 3 * 24 * H + 10000) },
+    ] },
+    { provider: "codex", name: "Codex", user: "d@example.com", plan: "Plus", readAt: iso(read), windows: [
+      { name: "5 hours", used: 0, period: 5 * 3600, resetsAt: iso(read + 5 * H) },
+      { name: "7 days", used: 10, period: 7 * 24 * 3600, startsAt: iso(now - 4 * 24 * H), resetsAt: iso(now + 3 * 24 * H + 10000) },
+    ] },
+  ];
+}
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const [lang, w] of Object.entries(words)) {
+    test(`${engine} ${lang}: Minimal tells a reset at 0 used, but not a window's not started`, async (t) => {
+      const more = unused();
+      const { page, errors } = await open(t, engine, lang, 440, "light", more);
+      await page.locator("#panelQuota .pq-compact").click();
+      const COP = '.pq-card[data-card="copilot|c@example.com"]', CDX = '.pq-card[data-card="codex|d@example.com"]';
+      await page.locator(`${COP}.pq-compact-card`).waitFor();
+      const [month] = await lines(page, COP);
+      assert.equal(month.pct, "0%");
+      assert.ok(month.reset.endsWith(" · " + w.d), `a month at 0 used resets ${w.d}, got ${JSON.stringify(month.reset)}`);
+      const [five, week] = await lines(page, CDX);
+      assert.equal(five.reset, "", "a window not started has no reset to tell");
+      assert.ok(week.reset.endsWith(" · " + w.d), `the week resets ${w.d}, got ${JSON.stringify(week.reset)}`);
+      // as the full card's ring tells the month's
+      await page.locator("#panelQuota .pq-compact").click();
+      await page.locator(`${COP} .pq-ring`).waitFor();
+      const tip = await page.evaluate((at) => resetTip(new Date(at)), more[0].windows[0].resetsAt);
+      assert.ok((await page.locator(`${COP} .pq-ring`).getAttribute("title")).includes(tip), "the full card's ring tells the month's reset");
+      assert.deepEqual(errors, []);
+    });
+  }
+}
+
+// a window's span is told once, read from the name as reported and not
+// from its translation, and "Daily" is a day's allowance, not the update
+// channel (Axel Burks on Discord: zh read "gpt-5.6-sol · 每日版 · 1d" and
+// every language "gpt-5.6-sol · 1d · 1d")
+const DAILY = { en: "Daily", zh: "每日", "zh-TW": "每日", ja: "日次", de: "Täglich" };
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const lang of Object.keys(words)) {
+    test(`${engine} ${lang}: a window's span is said once, a day's as a day's`, async (t) => {
+      const now = Date.now(), H = 3600000;
+      const day = (name, used) => ({ name, used, period: 86400, startsAt: iso(now - 10 * H), resetsAt: iso(now + 14 * H) });
+      const { page, errors } = await open(t, engine, lang, 440, "light", [
+        { provider: "sol", name: "Sol", user: "e@example.com", readAt: iso(now), windows: [
+          day("Daily", 40), day("gpt-5.6-sol · Daily", 10), day("gpt-5.6-sol · 1d", 20), day("gpt-5.6-sol · 1 day", 30),
+        ] },
+      ]);
+      const SOL = '.pq-card[data-card="sol|e@example.com"]';
+      await page.locator("#panelQuota .pq-compact").click();
+      await page.locator(`${SOL}.pq-compact-card`).waitFor();
+      assert.deepEqual((await lines(page, SOL)).map((l) => l.name), ["1d", "gpt-5.6-sol · 1d", "gpt-5.6-sol · 1d", "gpt-5.6-sol · 1d"]);
+      // the full card's rings (three at most) name a "Daily" window as a window's
+      await page.locator("#panelQuota .pq-compact").click();
+      await page.locator(`${SOL} .pq-ring`).first().waitFor();
+      const titles = await page.locator(`${SOL} .pq-ring`).evaluateAll((rs) => rs.map((r) => r.title.split("\n")[0]));
+      assert.ok(titles[0].startsWith(DAILY[lang] + " · "), `a ring named ${DAILY[lang]}, got ${JSON.stringify(titles)}`);
+      const channel = await page.evaluate(() => t("Daily"));
+      if (channel !== DAILY[lang]) assert.ok(!(await page.locator(SOL).textContent()).includes(channel) && !titles.join().includes(channel), `no ${channel} on the card`);
+      assert.deepEqual(errors, []);
+    });
   }
 }
 

@@ -18,7 +18,7 @@ import (
 // settled days, under settledCountVersion. A change that counts them
 // otherwise changes it: raise settledCountVersion and set this to the new
 // hash in the same commit.
-const settledCounted = "41f4e8d84ddc7052318d770dc746da396bee383f9cbebc3708021aee2a120bcc"
+const settledCounted = "e8956a51c64ac3415b8dd6c1aa493d45cc5878e4468fd81d8d732a5c62ebe96b"
 
 // The settled days, a page's cells and Codex's effort are kept on disk
 // under settledCountVersion, not under this package's source: an upgrade
@@ -42,6 +42,8 @@ func TestSettledCountedAsVersioned(t *testing.T) {
 	}
 	Append(Record{Time: now.AddDate(0, 0, -30), Agent: "claude", Provider: "openai", Model: "m", Input: 40, Output: 20, CacheRead: 300, CacheWrite: 50, Status: 200, Millis: 2000, TTFT: 1000, UpBytes: 2400, DownBytes: 800, ImageFilesSaved: 300})
 	Append(Record{Time: now.AddDate(0, 0, -25), Agent: "claude", Provider: "openai", Model: "m", Input: 9, Status: 500})
+	// a router's call, ranked by the model it picked
+	Append(Record{Time: now.AddDate(0, 0, -22), Agent: "pi", Provider: "fireworks-nexus", Model: "auto", Served: "accounts/fireworks/models/glm-5p3", Input: 1000, Output: 300, Millis: 3000, TTFT: 500, Status: 200})
 	codexEffort.Lock()
 	codexEffort.periods = map[Period]*effortEntry{}
 	codexEffort.Unlock()

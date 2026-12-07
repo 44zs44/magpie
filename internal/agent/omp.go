@@ -14,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -127,17 +128,65 @@ func ompRoot(home string) string {
 // it names.
 func ompDir(home string) (dir string, shared bool) {
 	root := ompRoot(home)
-	p, set := appdir.LookupEnv("OMP_PROFILE")
-	if !set {
-		p = appdir.Getenv("PI_PROFILE")
-	}
-	if p = strings.TrimSpace(p); ompProfileOK(p) {
+	if p := ompProfileEnv(); p != "" {
 		return filepath.Join(root, "profiles", p, "agent"), false
 	}
 	if d := appdir.Getenv("PI_CODING_AGENT_DIR"); filepath.IsAbs(d) {
 		return filepath.Clean(d), true
 	}
 	return filepath.Join(root, "agent"), false
+}
+
+// ompProfileEnv is the profile omp's variables pick (OMP_PROFILE, else
+// PI_PROFILE), "" for none or one omp refuses.
+func ompProfileEnv() string {
+	p, set := appdir.LookupEnv("OMP_PROFILE")
+	if !set {
+		p = appdir.Getenv("PI_PROFILE")
+	}
+	if p = strings.TrimSpace(p); ompProfileOK(p) {
+		return p
+	}
+	return ""
+}
+
+// OmpPluginsDir is the folder the omp a installs its plugins in (its
+// package.json, node_modules, omp-plugins.lock.json and the marketplace's
+// installed_plugins.json), found as omp's pi-utils 19.4.5 finds it
+// (dirs.ts getPluginsDir, DirResolver): plugins in the config root, ~/.omp
+// or a profile's ~/.omp/profiles/<name>; on Linux and macOS, once
+// $XDG_DATA_HOME/omp (a profile's $XDG_DATA_HOME/omp/profiles/<name>) is
+// there and the agent folder is omp's own, plugins there instead.
+// PI_CODING_AGENT_DIR moves the agent folder, never the plugins. "" for
+// an omp in WSL, or one that isn't omp.
+func OmpPluginsDir(a *Agent, home string) string {
+	if a == nil || a.WSL != "" {
+		return ""
+	}
+	profile := ""
+	if name, ok := strings.CutPrefix(a.ID, "omp#"); ok {
+		profile = name
+	} else if a.ID == "omp" {
+		profile = ompProfileEnv()
+	} else {
+		return ""
+	}
+	cfg := ompRoot(home)
+	if profile != "" {
+		cfg = filepath.Join(cfg, "profiles", profile)
+	}
+	if filepath.Clean(a.Dir) == filepath.Join(cfg, "agent") && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		if x := appdir.Getenv("XDG_DATA_HOME"); x != "" {
+			app := filepath.Join(x, "omp")
+			if profile != "" {
+				app = filepath.Join(app, "profiles", profile)
+			}
+			if _, err := os.Stat(app); err == nil {
+				return filepath.Join(app, "plugins")
+			}
+		}
+	}
+	return filepath.Join(cfg, "plugins")
 }
 
 func omp(home string) *Agent {
@@ -598,7 +647,11 @@ type ompModel struct {
 	Thinking  *ompThinking `yaml:"thinking,omitempty"`
 	Context   int          `yaml:"contextWindow,omitempty"`
 	MaxTokens int          `yaml:"maxTokens,omitempty"`
-	Input     []string     `yaml:"input,omitempty"`
+	// ImageCountBudget is how many images one request may carry. omp trims
+	// older images before sending past it (18.11.3); its gateway-side
+	// withinImageCap still applies as the final defense.
+	ImageCountBudget int      `yaml:"imageCountBudget,omitempty"`
+	Input            []string `yaml:"input,omitempty"`
 	// Kind is what the model is for when it isn't chat: "image" for one
 	// that draws, which omp's image role takes and no chat role does
 	// (ompImageModels)
@@ -725,9 +778,13 @@ func ompProvider() ompProviderEntry { return ompProviderAt(gateway.URL(), ompVer
 // reaches the gateway at gw.
 func ompProviderAt(gw, version string) ompProviderEntry {
 	takesMax := ompTakesMax(version)
+	takesImageCountBudget := version != "" && !Newer(ompImageCountBudgetSince, version)
 	ms := []ompModel{}
 	for _, m := range sharedModels("omp") {
 		e := ompModel{ID: m.ID, Name: m.Name, Context: m.Context, MaxTokens: maxTokens(m)}
+		if takesImageCountBudget {
+			e.ImageCountBudget = m.ImageCountBudget
+		}
 		if p := m.Price; p != nil {
 			e.Cost = &ompCost{Input: p.Input, Output: p.Output, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite}
 		}
@@ -809,6 +866,10 @@ func ompProviderAt(gw, version string) ompProviderEntry {
 	return e
 }
 
+// ompImageCountBudgetSince is the first omp whose custom model schema takes
+// imageCountBudget and trims a request before sending it.
+const ompImageCountBudgetSince = "18.11.3"
+
 // ompKindSince is the first omp whose models.yml takes a model's kind and
 // a runner API such as openai-images (pi-coding-agent 18.7.0,
 // models-config-schema-bundle.ts); 18.6.3's schema knows neither and turns
@@ -832,7 +893,7 @@ func ompImageModels(version string, chat []ompModel) []ompModel {
 		return nil
 	}
 	var out []ompModel
-	for _, m := range gateway.ImageModels() {
+	for _, m := range gateway.ImageModelsFor("omp") {
 		if slices.ContainsFunc(chat, func(c ompModel) bool { return c.ID == m.ID }) {
 			continue
 		}

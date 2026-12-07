@@ -39,7 +39,9 @@ type quotaScope struct {
 // scopeQuotas is the request's quota scope. It answers a held key that
 // may not be told quotas 403 (refuseHeld) and says so with ok false.
 func scopeQuotas(w http.ResponseWriter, r *http.Request) (*quotaScope, bool) {
-	who := access.Caller(r.Context())
+	// the accounts the key may use, not those its agent was set to use
+	// (#8635): the agent's choice says which serves it, not what it is told
+	who := access.Caller(r.Context()).BeforeAgent()
 	if !heldKey(who) {
 		return nil, true
 	}
@@ -158,8 +160,9 @@ func writeCards(w http.ResponseWriter, r *http.Request, s *quotaScope) {
 }
 
 // quotas is qs as the key may be told them. A window's whole (Holds,
-// #2333) is left out: it is reckoned from every call routed through the
-// account, other keys' and the owner's too, which a held key is not told.
+// #2333, and Spend) is left out: it is reckoned from every call routed
+// through the account, other keys' and the owner's too, which a held key
+// is not told.
 func (s *quotaScope) quotas(qs []provider.Quota) []provider.Quota {
 	if s == nil {
 		return qs
@@ -169,7 +172,7 @@ func (s *quotaScope) quotas(qs []provider.Quota) []provider.Quota {
 		if q.From == "" && s.card(q.Provider, q.User) {
 			ws := make([]provider.QuotaSpan, len(q.Windows))
 			for i, w := range q.Windows {
-				w.Holds, w.HoldsWhy = nil, ""
+				w.Holds, w.HoldsWhy, w.Spend, w.SpendWhy = nil, "", nil, ""
 				ws[i] = w
 			}
 			q.Windows = ws

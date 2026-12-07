@@ -46,9 +46,51 @@ func memberFastIn(entries []Entry, id string) (string, bool) {
 	return id[:i], true
 }
 
-// IsFast reports whether the group sends its member id fast.
+// IsFast reports whether the group sends its member id fast as its own
+// speed (Fast), not by the group's Speed: see MemberSpeed for both.
 func (g Group) IsFast(id string) bool {
 	return slices.Contains(g.Fast, id)
+}
+
+// The group's Speed, and a member's tier (SetMemberTier): the vendor's
+// fast mode, Ultrafast where an account offers it, and the usual speed
+// whatever the group's Speed says.
+const (
+	SpeedFast     = "priority"
+	SpeedUltra    = "ultrafast"
+	SpeedStandard = "standard"
+)
+
+// CleanSpeed is a group's Speed as it is kept: SpeedFast, SpeedUltra or
+// "" (as the agent asks), from those or the words a person types.
+func CleanSpeed(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", SpeedStandard, "agent", "default", "none", "off":
+		return "", nil
+	case SpeedFast, FastWord:
+		return SpeedFast, nil
+	case SpeedUltra, "ultra":
+		return SpeedUltra, nil
+	}
+	return "", fmt.Errorf("a group's speed is fast, ultrafast or standard (the agent's own), not %q", s)
+}
+
+// MemberSpeed is how the group sends its member id, model m as p serves
+// it: at its own speed where the user gave it one (Fast and Ultra, or
+// Standard: as the agent asks), else at the group's Speed where m has a
+// fast mode magpie can ask for (CanFast), as a member with no effort of
+// its own reasons as the group's effort says. The group's Ultrafast is
+// asked only where an account offers it on m (UltraOn, as the member's
+// own Ultrafast is offered), and fast where none does. ultra gives the
+// models Codex's accounts offer Ultrafast on, asked for only then.
+func (g Group) MemberSpeed(id string, p Provider, m string, ultra func() map[string]bool) (fast, ultrafast bool) {
+	if g.IsFast(id) {
+		return true, g.IsUltra(id)
+	}
+	if g.Speed == "" || slices.Contains(g.Standard, id) || IsGroupRef(id) || !CanFast(p, m) {
+		return false, false
+	}
+	return true, g.Speed == SpeedUltra && UltraOn(p, m, ultra())
 }
 
 // CanFast reports whether model, as p serves it, has a fast mode magpie
@@ -66,12 +108,21 @@ func (g Group) IsFast(id string) bool {
 //
 // A model the user said serves Fast (FastOffered, #8107) has it too,
 // whatever its vendor's list says.
+//
+// model is the id p lists it by, which may be one the user gave it
+// (SetModelID); what the vendor offers is read by the vendor's own id
+// (OwnModelID), so a model listed as "luna" is gpt-6-luna to Codex, and a
+// routing group's member of that id can be set Fast.
 func CanFast(p Provider, model string) bool {
 	return FastOffered(p, model) || listedFast(p, model)
 }
 
-// listedFast is CanFast by what magpie knows of the vendor alone.
+// listedFast is CanFast by what magpie knows of the vendor alone, asked by
+// the id p lists the model by.
 func listedFast(p Provider, model string) bool {
+	// the vendor's id: what its rules and lists below name the model by
+	// (pluginModel and RemoteTiers read either)
+	own := p.OwnModelID(model)
 	if p.IsPlugin() {
 		pp, ok := PluginOf(p.ID)
 		if !ok {
@@ -96,10 +147,10 @@ func listedFast(p Provider, model string) bool {
 		if listed && m.Fast {
 			return true
 		}
-		if strings.HasSuffix(model, "-fast") {
+		if strings.HasSuffix(own, "-fast") {
 			return false
 		}
-		_, ok = pluginModel(pp, model+"-fast")
+		_, ok = pluginModel(pp, own+"-fast")
 		return ok
 	}
 	if p.IsRemoteMagpie() {
@@ -113,16 +164,16 @@ func listedFast(p Provider, model string) bool {
 	if p.Account != nil {
 		switch p.Account.Agent {
 		case "codex":
-			return strings.HasPrefix(model, "gpt-")
+			return strings.HasPrefix(own, "gpt-")
 		case ChatGPTAPIID:
 			// OpenAI's API, where its list for the sign-in says so: the
 			// same "priority" Codex's /fast asks for (#7493)
-			return slices.Contains(siwcTiers(model), "priority")
+			return slices.Contains(siwcTiers(own), "priority")
 		case "cursor":
-			if strings.HasSuffix(model, "-fast") {
+			if strings.HasSuffix(own, "-fast") {
 				return false
 			}
-			_, ok := CursorVariants(model + "-fast")
+			_, ok := CursorVariants(own + "-fast")
 			return ok
 		}
 		return false
@@ -132,10 +183,10 @@ func listedFast(p Provider, model string) bool {
 	}
 	// on OpenAI's Responses API: a request translated for its Chat API is
 	// told no tier (TestCursorPluginFast)
-	if HostOf(p.Responses) == "api.openai.com" && openAIFast.MatchString(model) {
+	if HostOf(p.Responses) == "api.openai.com" && openAIFast.MatchString(own) {
 		return true
 	}
-	if HostOf(p.Anthropic) == "api.anthropic.com" && ClaudeFast(model) {
+	if HostOf(p.Anthropic) == "api.anthropic.com" && ClaudeFast(own) {
 		return true
 	}
 	return OwnFast(p, model)
@@ -161,7 +212,9 @@ func RemoteTiers(p Provider, model string) []string {
 // and asks for it all the same when the user switches it fast. Not where
 // CanFast knows the vendor's (OpenAI's own API). A model the user said
 // serves Fast (FastOffered) is asked for it so too, on a preset's
-// provider as well, and on OpenAI's own API.
+// provider as well, and on OpenAI's own API. model is the id p lists it
+// by, as FastOffered keeps it; whether it is a GPT model is read by the
+// provider's own id of it (OwnModelID).
 func OwnFast(p Provider, model string) bool {
 	if FastOffered(p, model) {
 		return true
@@ -169,7 +222,7 @@ func OwnFast(p Provider, model string) bool {
 	if !p.AddedByAddress() || p.IsBedrock() || HostOf(p.Responses) == "api.openai.com" {
 		return false
 	}
-	return (p.Responses != "" || p.Chat != "") && openAIFast.MatchString(modelSlug(model))
+	return (p.Responses != "" || p.Chat != "") && openAIFast.MatchString(modelSlug(p.OwnModelID(model)))
 }
 
 // AddedByAddress reports whether the user added the provider by its
@@ -258,6 +311,22 @@ func cleanFast(entries []Entry, g *Group) error {
 	g.Fast = out
 	// Ultra is a part of Fast: a member kept out of it is kept out here
 	g.Ultra = slices.DeleteFunc(slices.Clone(g.Ultra), func(u string) bool { return !slices.Contains(out, key(u)) })
+	var err error
+	if g.Speed, err = CleanSpeed(g.Speed); err != nil {
+		return err
+	}
+	// held at the usual speed: a model of the group's, once, that isn't
+	// sent fast of its own. Kept while the group has no Speed, for when
+	// it has one again
+	var std []string
+	for _, m := range g.Standard {
+		m = key(m)
+		if model, _ := memberEffortIn(entries, m); IsGroupRef(model) || !slices.Contains(members, m) || slices.Contains(out, m) || slices.Contains(std, m) {
+			continue
+		}
+		std = append(std, m)
+	}
+	g.Standard = std
 	return nil
 }
 
@@ -276,23 +345,32 @@ func (g *Group) SetMemberFast(id string, fast bool) {
 	g.SetMemberTier(id, tier)
 }
 
-// SetMemberTier sends the group's member id at tier: "" the usual speed,
-// "priority" fast, "ultrafast" the faster mode of an account that offers
-// it. Only a member that is in the group is switched on.
+// SetMemberTier sends the group's member id at tier: "" as the group's
+// Speed says (the usual speed while it has none), "priority" fast,
+// "ultrafast" the faster mode of an account that offers it, SpeedStandard
+// the usual speed whatever the group's Speed says. Only a member that is
+// in the group is set.
 func (g *Group) SetMemberTier(id, tier string) {
-	g.Fast = slices.DeleteFunc(slices.Clone(g.Fast), func(x string) bool { return x == id })
-	g.Ultra = slices.DeleteFunc(slices.Clone(g.Ultra), func(x string) bool { return x == id })
-	if tier != "" && slices.Contains(g.Members, id) {
-		g.Fast = append(g.Fast, id)
-		if tier == "ultrafast" {
-			g.Ultra = append(g.Ultra, id)
-		}
+	not := func(x string) bool { return x == id }
+	g.Fast = slices.DeleteFunc(slices.Clone(g.Fast), not)
+	g.Ultra = slices.DeleteFunc(slices.Clone(g.Ultra), not)
+	g.Standard = slices.DeleteFunc(slices.Clone(g.Standard), not)
+	if tier == "" || !slices.Contains(g.Members, id) {
+		return
+	}
+	if tier == SpeedStandard {
+		g.Standard = append(g.Standard, id)
+		return
+	}
+	g.Fast = append(g.Fast, id)
+	if tier == "ultrafast" {
+		g.Ultra = append(g.Ultra, id)
 	}
 }
 
 // RenameMember has the group's member from go by to (its effort changed):
-// its rules, its pick, its fast mode, its being off and its weight
-// follow it.
+// its rules, its pick, its speed, its being off and its weight follow
+// it.
 func (g *Group) RenameMember(from, to string) {
 	for i, m := range g.Members {
 		if m == from {
@@ -321,6 +399,11 @@ func (g *Group) RenameMember(from, to string) {
 	for i, f := range g.Ultra {
 		if f == from {
 			g.Ultra[i] = to
+		}
+	}
+	for i, f := range g.Standard {
+		if f == from {
+			g.Standard[i] = to
 		}
 	}
 	for i, p := range g.Placed {

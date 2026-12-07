@@ -1,8 +1,8 @@
 # Sync and backup
 
 `internal/backup` collects magpie's portable setup into a passphrase-sealed
-bundle. `internal/davsync` keeps that bundle in a WebDAV folder, an S3 bucket
-or a GitHub repository. It merges changes between computers; it does not
+bundle. `internal/davsync` keeps that bundle in a WebDAV folder, an S3 bucket,
+an Azure Blob Storage container or a GitHub repository. It merges changes between computers; it does not
 clone a working tree or synchronize arbitrary files.
 
 ## Sources of truth
@@ -19,6 +19,21 @@ clone a working tree or synchronize arbitrary files.
   403 SignatureDoesNotMatch once a sync had an ETag to ask with. [`github.go`](../../internal/davsync/github.go)
   interprets `github://owner/repo[/prefix]`, with `Config.Branch` selecting a
   branch or using the repository's default.
+- [`azblob.go`](../../internal/davsync/azblob.go) keeps it in an Azure Blob
+  container (canlee886 on X), `azure://<account>/<container>[/<prefix>]`,
+  as S3 does: ETags, `If-Match`, the first write `If-None-Match: *` (a 409
+  BlobAlreadyExists or 412 ConditionNotMet is another computer's write),
+  and List Blobs paged through `NextMarker` to the end or an error. It calls
+  the Blob service's REST API with `net/http`, no Azure SDK. `Password` is
+  a SAS token (sent as each request's query) or the account key (Shared
+  Key: each request signed, the key never sent); `azureSecret` tells them
+  apart. `Endpoint` is empty for `<account>.blob.core.windows.net`, else
+  another cloud's or Azurite's address. The form and `magpie azure on` take
+  the container's SAS URL whole (`Config.Container`, never saved): its
+  token becomes the secret, and the address is shown back without it
+  (`View.Container`). A SAS on the command line is refused, as a secret
+  given there would stay in the shell's history; it is asked for. A token
+  or key is only kept for the same account and endpoint (`sameAccount`).
 - [`backup.go`](../../internal/backup/backup.go) owns bundle contents and
   sealing. Sync divides the setup into providers, settings, profiles, agents
   and library. Each part, provider keys, memory, usage, sign-ins and the
@@ -48,6 +63,24 @@ clone a working tree or synchronize arbitrary files.
   `held`, which no reader reads, and comes back when what counted it goes
   (`TestReportedCallCountedOnceAcrossComputers`,
   `TestReportedCopiesKeptBeforeSettledOnce`).
+- [`agents.go`](../../internal/davsync/agents.go) puts this computer's
+  agents, with where each keeps its instructions, MCP servers, skills and
+  subagents (`library.Mine`), at `usage/<id>.magpie-agents`, gzipped and
+  sealed as usage is, whenever the library part is synced, sharing usage or
+  not, and following the server or not. It is put when it changes, or
+  weekly so the others can tell a computer still syncing, and looked at
+  every 15 minutes (`agentsEvery`; a forced sync looks at once). A computer
+  writes and removes only its own record; the others' are read (a record
+  must name the id its file does) and kept in `elsewhere.json` for the
+  Library to list (`library.SetElsewhere`; see the
+  [Library](library.md)'s Another synced computer's agents). With the
+  library part off it removes its own record and keeps none of the others';
+  `Off` drops them too. The record and `elsewhere.json` carry the parts
+  each computer leaves out (`libOff`), so skills or MCP servers either
+  side doesn't sync aren't offered across; a part switched here looks
+  again at once. The record is no part of the backup, nor of a
+  sync's hash: a tick for another computer's agent goes in the library as
+  any tick does (`TestAgentOnAnotherComputerThroughSync`).
 - [`restore.go`](../../internal/davsync/restore.go) replaces local parts from
   the remote bundle, first keeping the local setup for Undo.
 - [`backup.go`](../../internal/gui/backup.go), the Settings form in
@@ -162,21 +195,39 @@ Restore and the Restore's Undo do not (`TestProviderSettingsStayOnEachComputer`,
 `TestModelPicksStayOnEachComputer`, `TestProviderSettingsHereTurnedOnSendsNothing`,
 `TestWithSettingsOf`, `sync-provider-settings-here.test.cjs`).
 
-A provider can also be kept on one computer
-([`Provider.ThisDevice`](../../internal/provider/provider.go): the provider
-row's menu, `magpie provider this-device <id> yes|no`), for a local model that
-exists only there (treydtw on X). `collect` leaves it, and its place in the
-provider order, out of what sync sends, so changing it is no change to push
-and the other computers lose their copy of it at their next sync. When a
-bundle is brought in, `provider.Mirror` neither replaces nor removes a provider
+A provider can also be kept on one computer, for a local model that exists
+only there (treydtw and A11enChanne1 on X: a Mac that runs no local model
+and a Windows PC that runs Ollama, on one sync).
+[`Provider.OnThisDevice`](../../internal/provider/this_device.go) says which:
+one marked so (`ThisDevice`: the provider row's menu, Only on this device,
+or `magpie provider this-device <id> yes|no`), and one whose every URL is on
+this computer's loopback (`localhost`, `127.0.0.0/8`, `::1`, `0.0.0.0`: the
+Ollama, LM Studio, llama.cpp and other local presets at their own address),
+unless the user unticked Only on this device for it (`SyncLocal`), as for a
+server each computer runs alike. A local preset at a LAN address is
+reachable from the others and syncs. The row's menu shows the effective
+state.
+
+`collect` leaves a provider kept here, and its place in the provider order,
+out of what sync sends, so changing it is no change to push. When a bundle
+is brought in, `provider.Mirror` neither replaces nor removes a provider
 kept here, whatever the other computers have under its id, and takes in none
-that a bundle marks as kept on its computer
-(`TestProviderOnThisDeviceStaysOnIt`). It is off by default for every provider,
-local addresses included: a copy of a `127.0.0.1` provider on a computer that
-runs the same local server works, and turning it on by default would take the
-copies off the computers that have one. A file backup (`backup.Collect`) still
-carries the provider, with the mark, and a Restore keeps the mark a provider
-here has.
+that is kept on the computer that sent it (`TestProviderOnThisDeviceStaysOnIt`,
+`TestMirrorKeepsLoopbackProviders`); `MirrorOrder` leaves it in its place
+(`TestMirrorOrderKeepsKeptPlace`). Going up, the providers part puts back
+the server's providers this computer leaves alone (`keepTheirsOfHere`, with
+their icons and places): one under the id of a provider kept here, and one on
+the loopback of the computer that sent it, as a magpie before this one sent
+them. Without that, the Mac's push would take the PC's Ollama from the
+server, and an older magpie on the PC would then remove its own
+(`TestLoopbackProviderStaysOnItsComputer`, `TestServersLoopbackProvidersGoBackUp`).
+So marking a provider at one computer leaves the copies the others already
+have; each removes its own. The ids kept here are read from providers.json
+for each sync (`provider.KeptHere`); an unreadable file stops the sync. A
+group whose member names a provider kept elsewhere syncs as it is: the
+member shows as not ready on a computer without it. A file backup
+(`backup.Collect`) still carries the provider, with the mark, and a Restore
+keeps the mark a provider here has.
 
 Sharing turned on at one computer never turns it on or off at another
 (Lullaby on Discord). A backup restored onto a new computer leaves sharing as
@@ -196,13 +247,28 @@ sync's state write.
 
 A first computer creates a remote backup. Another computer joining takes
 the remote setup and keeps displaced local parts in its sync folder. A
-part the file holds nothing of its own in (`unset`: no providers or
-routing groups, the default settings, no profiles, an empty library) is
+part the file holds nothing of its own in is
 the folder never having had one, not a removal: on a join, a computer
 with that part set up keeps it and sends it up (#5642: an empty computer
 that synced first emptied the next one's providers and groups). After the
 join an emptied part is a removal and spreads as before
-(`TestSyncEmptyFirstKeepsLaterSetups`).
+(`TestSyncEmptyFirstKeepsLaterSetups`). `unset` counts every kind of
+thing a part carries, so a computer with only one kind keeps it (#8931:
+a library of only environment variables was cleared):
+
+- providers: no provider, routing group, saved proxy, web search API or
+  plugin (the providers' pictures and order name providers);
+- settings: the default settings, no gateway key but the LAN one, no
+  account group;
+- profiles: none;
+- library (`libraryUnset`): no text, server, skill, skill group,
+  subagent, command, rule, hook, environment variable, plugin, Claude
+  plugin or billion-context file, memory not left out and no set of
+  instructions but the default one.
+
+`TestLibraryUnsetCountsEveryField` and `TestPartsUnsetCountEveryField`
+fail on a field added to `library.Bundle` or `backup.Bundle` that is
+neither counted nor said to hold nothing of its own.
 Subsequent syncs compare each part with the hashes from the previous sync:
 local-only changes go up, remote-only changes come down, and a part changed
 on both sides keeps the newer version while retaining the replaced copy.
@@ -224,7 +290,7 @@ A 403 to the read without the condition is the account's
 
 A computer can follow the server instead (`Config.FollowServer`, set only
 by `SetFollowServer`: Settings → Sync → This computer → Follows the
-server, `/api/davsync/follow-server`, or `magpie <webdav|s3|github>
+server, `/api/davsync/follow-server`, or `magpie <webdav|s3|github|azure>
 follow on|off`; Ramon317317 on X). It takes every changed part from the
 file whichever side is newer, never writes the file (not a merged
 sign-in, not a rebuild of a damaged file), and a change made on it is
@@ -352,7 +418,7 @@ it does, and take it back.
   unsaved setup, and its Save and sync is
   the form's ordinary save, without a token. Reached by Settings → Sync →
   Preview a sync, the form's Preview, `/api/davsync/preview`,
-  `/api/davsync/sync-previewed` and `magpie <webdav|s3|github> preview`.
+  `/api/davsync/sync-previewed` and `magpie <webdav|s3|github|azure> preview`.
 - **Undo.** A sync that brings parts in keeps this computer's setup first
   (`keepSealed`, as a join does) and records `state.Applied`. `UndoSync`
   puts those parts back from that file, after keeping what is here now.
@@ -364,6 +430,64 @@ it does, and take it back.
   local change, and that whole part goes up. `/api/davsync/undo-sync`,
   Settings → Sync → Undo the last sync, `magpie <kind> undo-sync`.
   Restore's Undo (`davsync/undo`) is unchanged: it undoes a Restore.
+
+## The library's skills and MCP servers, and other systems' paths
+
+GenevaVelm7852 on X: one library on Ubuntu and on Windows 11, whose skills
+and MCP servers name each system's paths. Two parts to it:
+
+- **Paths, every bundle.** What comes in is fitted to this computer in
+  `library.Put` ([`mcp_os.go`](../../internal/library/mcp_os.go),
+  [`skill_os.go`](../../internal/library/skill_os.go)), the way `KeepOwn`
+  keeps a computer's own settings. A server start written for the other
+  system (`C:\…`, `x.exe`, `cmd /c …` on a Mac or Linux; `/usr/…` on
+  Windows) never replaces one this computer runs, nor does its own start
+  written the other system's way; a path in another computer's home is
+  read in this one's when the file is there; a new `cmd /c x` server
+  comes in as `x` on a Mac or Linux. A folder skill whose folder isn't
+  here keeps this computer's folder (the same path in this home, or the
+  one it had). What came in is kept as `Server.Shared` / `Skill.Shared` and
+  carried on in place of this computer's, so neither computer sends its
+  own back over the other's (`TestServersLinuxIntoWindows`,
+  `TestServersWindowsIntoLinux`, `TestServerPathInOtherHome`,
+  `TestSkillFolderBetweenSystems`, `TestSkillFolderInOtherHome`). Not
+  fitted: hook commands and an MCP server's env values beyond a home path
+  (#8742).
+- **Left out, by choice.** `library.Bundle.Without` names the parts a
+  bundle leaves out (`PartSkills`, `PartMCP`; [`carry_parts.go`](../../internal/library/carry_parts.go)),
+  and `Put` leaves this computer's of those as they are, so an empty list
+  never reads as every one removed. A bundle that leaves one out is sealed
+  as envelope version 2 (`sealVersion`); version 1, every file made before
+  and every whole one since, reads as before, and a magpie before this
+  refuses version 2 as "made by a newer magpie" rather than removing
+  skills or servers. Every surface has the switch, on unless turned off:
+  - Sync: `Config.Skills`, `MCP` (`*bool`, nil yes), under the form's
+    Advanced while Library is ticked; `set skills=no mcp=no` in the CLI.
+    This computer's choice, never in the setup text. A computer that
+    leaves a part out neither reads nor writes it: `keepServersOwn` puts
+    the server's part back into what goes up, and the file says `Without`
+    only when every writer left it out. The preview names no item of it.
+    `state.LibHere` records the choice; a part turned back on joins by
+    name both ways (`library.Joined`, `turnedOn`): the server's come here,
+    this computer's go up, this computer's winning a shared name, and the
+    rest of the library is the newer side's as before
+    (`TestSyncLeavesMCPOut`, `TestSyncFirstWriterLeftMCPOut`,
+    `TestSyncSkillsOffAndBackOn`).
+  - Export and Import: an Advanced fold under the ticks (`skills`, `mcp` in
+    `/api/backup/{export,import}`); `magpie backup|restore --no-skills
+    --no-mcp`. Import leaves this computer's of a part not ticked, from a
+    whole file too (`TestBackupLeavesLibraryParts`,
+    `TestBackupLibraryPartsRoutes`, `TestBackupRestoreLibraryPartsCLI`).
+  - Back up by itself: `AutoConfig.NoSkills`, `NoMCP`, the "Skills and MCP
+    servers" row (`/api/autobackup/set {skills, mcp}`). The backup made
+    before a restore is whole, so its undo puts all of it back
+    (`TestAutoBackupLeavesLibraryParts`).
+  The GUI is checked by `sync-library-parts.test.cjs`.
+- **Files already on a server** are version 1 and whole. Nothing changes
+  until a computer turns a part off: its own stays, and the server's goes
+  on for the others. Not handled: a part turned back on brings back what
+  another computer deleted meanwhile, since there is no record of a
+  deletion while the part was off.
 
 ## Backups by themselves
 
@@ -421,6 +545,30 @@ clock.
   (below) or portable mode (`internal/appdir`); docs/start's
   `#data-folder` gives all three (`TestAutoInsideMagpiesFolder`,
   `auto-backup.test.cjs`).
+- **iCloud Drive** ([`icloud.go`](../../internal/backup/icloud.go),
+  iTialx on X): on a Mac whose
+  `~/Library/Mobile Documents/com~apple~CloudDocs` is a folder, the status
+  has `icloud` and Change… opens the app's menu with iCloud Drive and
+  Choose a folder…. iCloud Drive posts `set {icloud: true}` (`UseICloud`):
+  `Dir` becomes `iCloud Drive/magpie/<computer>`, made then, the computer
+  named as sync names it (`usage.Computer`, what a file name can't hold
+  made `-`, else its id). Each Mac has its own folder, so one's schedule,
+  pruning and list never take another's backups for its own; the full path
+  is saved, so renaming the Mac later doesn't move it. Restoring on a new
+  Mac is Choose a folder… on the old one's. `icloudPath` (the folder's path
+  in iCloud Drive) names it "iCloud Drive › magpie › <computer>".
+  Optimize Mac Storage's evicted files are a backup not read yet
+  (`unread`, counted beside the versions, never "None yet"): a dataless
+  file (`SF_DATALESS`, macOS 14 on) is not read, since that waits on the
+  download under `autoMu`, and a `.<name>.icloud` placeholder (macOS 12
+  and 13) stands for `<name>`, pruned by it. Each gets
+  `brctl download` at most every ten minutes (`askDownload`) and is read
+  at a later look. A read that fails for any other reason is unread too
+  and not cached, so it is tried again; only a read, a damaged file or a
+  newer magpie's is cached. A conflict copy (`… 2.json`) is at no
+  backup's name. A folder in iCloud Drive with iCloud Drive gone (signed
+  out) is an error, and nothing makes a plain folder in its place
+  (`ICloudGone`; `icloud_test.go`, `auto-backup-icloud.test.cjs`).
 - **Sign-ins:** off unless picked (`SignIns`, with `Passphrase`); see
   [Sign-ins, when picked](#sign-ins-when-picked).
 - **Plugins:** ride the providers part. `AddPlugins` only adds, so a removal is
@@ -430,6 +578,28 @@ clock.
   can't be removed (its agent is on magpie) is tried again next sync. A plugin
   added on one side stays (dolacmeo on X; `TestSyncPluginRemovalSpreads`). Not
   yet: an older sync with no record (`state.Plugins` empty) removes nothing.
+  A Git plugin's different ref or equivalent GitHub address resolves to the
+  installed dependency's name (`plugin.Name`, `gitName` in
+  [`store.go`](../../internal/plugin/store.go)). Such a spec change keeps the
+  plugin, and a later uninstall propagates (`TestSyncGitPluginSpecs`, #8847).
+- **Saved proxies:** ride the providers part (`Bundle.Proxies`, taken out of
+  the settings), their passwords and SSH keys only when the providers' keys
+  go. `bring` puts them in before the providers, as `backup.Restore` does, so
+  a provider's, an account's or a model's `@id` choice resolves on the
+  computer it comes to; sync, Restore from the server and Undo all go through
+  it. They are merged (`settings.MergeProxies`): one with the same id takes
+  the sent address, name and login, a keyless one keeping the password set
+  here; one only here stays, so an Undo or a sync never takes a proxy away.
+  A failover group comes with its proxies and their order; one sent by a
+  magpie before groups (its first proxy's address, no members) leaves a
+  group here a group while the address is the same (`TestSyncBringsAFailoverGroup`,
+  `TestFailoverGroupInABackup`).
+  Before #8634 `bring` left them out (ManTouMT), so a computer that joined
+  then has the providers naming a proxy it lacks (`provider.ProxyGone`).
+  A state from then has no `proxies` mark (`state.Proxies`); its next sync
+  puts the server's file's proxies in once, though nothing changed on either
+  side, and writes nothing up (`healProxies`, `TestSyncBringsSavedProxies`,
+  `TestSyncPutsInProxiesOlderSyncsLeftOut`, `TestRestoreBringsSavedProxies`).
 - **Memory:** on unless turned off (`Memory`), merged memory by memory in
   `syncOnce` after the sign-ins, never replaced as a part; see
   [Memory's backups and sync](memory.md#backups-and-sync).
@@ -745,7 +915,8 @@ with them (`Parts.AgentFiles`). Back up by itself doesn't carry them.
   creation returns `errChanged`. Other 422
   responses stay actionable errors. Authentication, permission and branch
   failures remain distinct from missing files. Rate limits use sync backoff.
-- The request archive goes to S3 only when sync has a bucket. Its objects are
+- The request archive goes to the bucket only when sync has one: an S3
+  bucket or an Azure Blob container (`SyncBucket`). Its objects are
   separate from the encrypted setup and usage files. In the bucket it is kept
   to `RequestArchiveMB` (1 GiB unless set; synced, as every computer writes
   the one bucket) by `gateway/archive_bucket.go`: the oldest calls past it
@@ -900,8 +1071,8 @@ dependencies may need installing again there
 
 ```sh
 go test -tags nogui ./internal/davsync ./internal/library ./internal/backup
-go test -tags nogui ./internal/cli -run 'TestGitHubCmd|TestWebdavCmd|TestS3Cmd|TestCommitAsArg'
-node --test internal/gui/tests/github-sync.test.cjs internal/gui/tests/sync-commit-as.test.cjs internal/gui/tests/s3-sync.test.cjs internal/gui/tests/sync-other-kind.test.cjs internal/gui/tests/sync-follow-server.test.cjs internal/gui/tests/sync-agentfiles.test.cjs
+go test -tags nogui ./internal/cli -run 'TestGitHubCmd|TestWebdavCmd|TestS3Cmd|TestAzureCmd|TestCommitAsArg'
+node --test internal/gui/tests/github-sync.test.cjs internal/gui/tests/sync-commit-as.test.cjs internal/gui/tests/s3-sync.test.cjs internal/gui/tests/azure-sync.test.cjs internal/gui/tests/sync-other-kind.test.cjs internal/gui/tests/sync-follow-server.test.cjs internal/gui/tests/sync-agentfiles.test.cjs
 ```
 
 `TestGitHubEmptyRepository` covers the first encrypted backup initializing an
@@ -931,6 +1102,20 @@ GitHub App's bot and for a backup in parts; `TestGitHubCommitAsChecked`
 covers refused identities, WebDAV dropping it, Status, the setup text and
 the server kept for moving back; `TestCommitAsArg` the CLI's `commit-as`;
 `sync-commit-as.test.cjs` the form.
+
+`TestAzureSharedKeyVectors` checks Shared Key against Azure's documented
+string-to-sign and against signatures computed apart from the code
+(openssl), the emulator's doubled account in the path included.
+`TestAzureSync` syncs two computers through a fake Blob service that
+checks every request's SAS signature or recomputes its Shared Key one, and
+a race between them; `TestAzurePut`, `TestAzureErrors` and
+`TestAzureUsageListingMustFinish` cover conditional writes, expired or
+refused tokens and throttling, and a listing that never ends;
+`TestAzureArchiveBucket` the request archive; `TestConfigureAzureSecret`
+which secret is kept; `TestAzureCmd` the CLI; `azure-sync.test.cjs` the
+form, with a SAS URL and with an account key. No test reaches Azure, and
+none was run against a real account: a container's firewall, a stored
+access policy or a SAS without List is only as the docs describe it.
 
 Go tests use `testenv` homes and HTTP fixtures. Browser tests use isolated
 API fixtures in Chromium and WebKit. A live GitHub write requires a test

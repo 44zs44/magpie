@@ -450,6 +450,20 @@ func codexCatalogMerge(cur, generated []byte, was codexCatalogBaseline, next *co
 			}
 		}
 		if tracked && managed {
+			// The Codex app's generated list follows its source's speeds: Fast
+			// ticked in magpie is a new list for a running app-server. A local
+			// catalog of the user's own keeps its speeds.
+			if next.Source == "desktop" {
+				for _, k := range []string{"service_tiers", "additional_speed_tiers", "visibility"} {
+					if old.Generated[k].Hash != next.Models[slug].Generated[k].Hash {
+						if raw, ok := models[slug][k]; ok {
+							fields[k] = raw
+						} else {
+							delete(fields, k)
+						}
+					}
+				}
+			}
 			keepLocalLevels := false
 			if last, ok := was.Last[slug]; ok {
 				state, err := provider.CodexModelEditState(codexCatalogRef(slug))
@@ -559,7 +573,17 @@ func codexCatalogMerge(cur, generated []byte, was codexCatalogBaseline, next *co
 			kept = append(kept, slug)
 		}
 	}
-	if tracked && (was.Ordering != next.Ordering || restoredOrderChanged) {
+	desktopReorder := false
+	if next.Source == "desktop" && len(was.Order) == len(next.Order) && !slices.Equal(was.Order, next.Order) {
+		desktopReorder = true
+		for _, slug := range was.Order {
+			if !slices.Contains(next.Order, slug) {
+				desktopReorder = false
+				break
+			}
+		}
+	}
+	if tracked && (was.Ordering != next.Ordering || restoredOrderChanged || desktopReorder) {
 		// Keep local-only rows in their slots, and fill managed slots in
 		// Magpie's order. Codex's existing slots are ordered by priority,
 		// which can differ from their positions in the JSON array.

@@ -17,7 +17,9 @@
 //   - DELETE /api/groups/<id>, with the token (or the site's admin token,
 //     SHARE_ADMIN, for a group reported), takes it down for good.
 //   - GET /api/groups/<id> is one, with its users and likes; GET
-//     /api/groups?sort=top|new&q=&page= the listed ones, a page at a time;
+//     /api/groups?sort=top|hot|liked|new&q=&page= the listed ones, a page
+//     at a time: the most used this week, the most new users and likes
+//     this week, the most liked, or the newest first;
 //     GET /api/groups?ids=a,b the version of each of these, listed or not,
 //     for the app to tell an imported group's author changed it.
 //   - POST /api/groups/report {id, groups} is the app's daily report of
@@ -74,48 +76,73 @@ const SCHEMA = [
   "CREATE INDEX IF NOT EXISTS group_likes_gid ON group_likes (gid)",
   "CREATE TABLE IF NOT EXISTS asks (who TEXT NOT NULL, hour INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (who, hour))",
 ];
+// columns added since the tables were made: the day a user first
+// reported a group and the day a like was given, for Most popular. Rows
+// from before have neither (NULL): popular counts them only for a group
+// shared in the last week, all of whose users and likes are that new.
+const COLUMNS = [
+  ["group_uses", "first", "TEXT"],
+  ["group_likes", "day", "TEXT"],
+];
+// addColumns adds each of cols ([table, column, type]) a table lacks
+export async function addColumns(db, cols) {
+  const have = {};
+  for (const [table, c, type] of cols) {
+    have[table] ??= new Set(((await db.prepare(`PRAGMA table_info(${table})`).all()).results || []).map((r) => r.name));
+    if (have[table].has(c)) continue;
+    try {
+      await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${c} ${type}`).run();
+    } catch (e) {
+      // another request added it first
+      if (!/duplicate column/i.test(String(e?.message))) throw e;
+    }
+  }
+}
 // the tables are made once an isolate, for each database it is given
 const made = new WeakMap();
 function schema(db) {
   if (!made.has(db))
     made.set(
       db,
-      db.batch(SCHEMA.map((s) => db.prepare(s))).catch((e) => {
-        made.delete(db);
-        throw e;
-      }),
+      db
+        .batch(SCHEMA.map((s) => db.prepare(s)))
+        .then(() => addColumns(db, COLUMNS))
+        .catch((e) => {
+          made.delete(db);
+          throw e;
+        }),
     );
   return made.get(db);
 }
 
-function json(body, status = 200, cache = "no-store") {
+export function json(body, status = 200, cache = "no-store") {
   return new Response(JSON.stringify(body), {
     status,
     headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": cache },
   });
 }
-const refuse = (status, error) => json({ error }, status);
+export const refuse = (status, error) => json({ error }, status);
 
 function hex(buf) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
-async function sha256(s) {
+export async function sha256(s) {
   return hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
 }
-function randomID() {
+export function randomID() {
   const a = "abcdefghijklmnopqrstuvwxyz234567";
   return [...crypto.getRandomValues(new Uint8Array(12))].map((b) => a[b & 31]).join("");
 }
-function randomToken() {
+export function randomToken() {
   return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
-function randomNonce() {
+export function randomNonce() {
   return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
 }
 
 // same is a and b compared in a time that doesn't depend on where they
 // differ
-function same(a, b) {
+export function same(a, b) {
   if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
   let d = 0;
   for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
@@ -124,7 +151,7 @@ function same(a, b) {
 
 // held counts the caller's ask, under kind, and reports whether it has
 // made rate of them this hour already
-async function held(db, req, now, kind, rate) {
+export async function held(db, req, now, kind, rate) {
   const who = (await sha256(kind + (req.headers.get("CF-Connecting-IP") || ""))).slice(0, 24);
   const row = await db
     .prepare("INSERT INTO asks (who, hour, n) VALUES (?1, ?2, 1) ON CONFLICT (who, hour) DO UPDATE SET n = n + 1 RETURNING n")
@@ -135,7 +162,7 @@ async function held(db, req, now, kind, rate) {
 const heldShare = (db, req, now) => held(db, req, now, "magpie-groups:", RATE);
 const heldAsk = (db, req, now) => held(db, req, now, "magpie-group-asks:", ASK_RATE);
 
-const day = (t) => new Date(t).toISOString().slice(0, 10);
+export const day = (t) => new Date(t).toISOString().slice(0, 10);
 export const groupURL = (id) => `${SITE}/g/${id}`;
 
 async function authorized(req, env, row) {
@@ -203,6 +230,23 @@ async function read(req) {
 
 // counted is each group's users this week and its likes
 const COUNTED = `(SELECT COUNT(*) FROM group_uses u WHERE u.gid = g.id AND u.day >= ?1) AS uses, (SELECT COUNT(*) FROM group_likes l WHERE l.gid = g.id) AS likes`;
+// popular is how many began to use a group or liked it in the week to
+// ?1, the day a week ago; a row from before the days were kept is as new
+// as its group when the group was shared since then
+const popular = (now) => {
+  const fresh = `g.created >= ${Math.floor(now - WEEK)}`;
+  return `(SELECT COUNT(*) FROM group_uses u WHERE u.gid = g.id AND u.day >= ?1 AND (u.first >= ?1 OR (u.first IS NULL AND ${fresh}))) + (SELECT COUNT(*) FROM group_likes l WHERE l.gid = g.id AND (l.day >= ?1 OR (l.day IS NULL AND ${fresh}))) AS hot`;
+};
+// ORDER is each sort's order: the most used this week, the most new
+// users and likes this week, the most liked, the newest
+const ORDER = {
+  top: "uses DESC, likes DESC, g.updated DESC",
+  hot: "hot DESC, uses DESC, likes DESC, g.created DESC",
+  liked: "likes DESC, uses DESC, g.updated DESC",
+  new: "g.created DESC",
+};
+// SORTS are the sorts a list is asked in; any other is top
+export const SORTS = Object.keys(ORDER);
 
 function parsed(body) {
   try {
@@ -212,8 +256,8 @@ function parsed(body) {
   }
 }
 
-// listed is a page of the listed groups, the most used or the newest
-// first, matching q if there is one
+// listed is a page of the listed groups in sort's order (ORDER),
+// matching q if there is one
 export async function listed(db, { sort = "top", q = "", page = 0 } = {}, now = Date.now()) {
   const args = [day(now - WEEK)];
   let where = "g.public = 1";
@@ -221,9 +265,9 @@ export async function listed(db, { sort = "top", q = "", page = 0 } = {}, now = 
     args.push("%" + q.toLowerCase().replace(/[\\%_]/g, (c) => "\\" + c) + "%");
     where += " AND (lower(g.title) LIKE ?2 ESCAPE '\\' OR lower(g.description) LIKE ?2 ESCAPE '\\' OR g.models LIKE ?2 ESCAPE '\\')";
   }
-  const order = sort === "new" ? "g.created DESC" : "uses DESC, likes DESC, g.updated DESC";
+  const order = ORDER[sort] || ORDER.top;
   const { results } = await db
-    .prepare(`SELECT g.id, g.title, g.description, g.author, g.version, g.updated, g.created, g.body, ${COUNTED} FROM groups g WHERE ${where} ORDER BY ${order} LIMIT ${PER_PAGE + 1} OFFSET ${page * PER_PAGE}`)
+    .prepare(`SELECT g.id, g.title, g.description, g.author, g.version, g.updated, g.created, g.body, ${COUNTED}${sort === "hot" ? ", " + popular(now) : ""} FROM groups g WHERE ${where} ORDER BY ${order} LIMIT ${PER_PAGE + 1} OFFSET ${page * PER_PAGE}`)
     .bind(...args)
     .all();
   const more = results.length > PER_PAGE;
@@ -258,15 +302,15 @@ async function one(db, id, now) {
 // the list's query, as read: sort, q and page, cleaned
 function query(url) {
   const p = url.searchParams;
-  const sort = p.get("sort") === "new" ? "new" : "top";
+  const sort = SORTS.includes(p.get("sort")) ? p.get("sort") : "top";
   const q = (p.get("q") || "").replace(/[\0-\x1f\x7f]/g, "").trim().slice(0, MAX_QUERY);
   const page = Math.min(Math.max(parseInt(p.get("page") || "0", 10) || 0, 0), 1000);
   return { sort, q, page };
 }
 
-const edge = () => globalThis.caches?.default;
+export const edge = () => globalThis.caches?.default;
 
-async function bodyOf(req, most = 16 << 10) {
+export async function bodyOf(req, most = 16 << 10) {
   if (+(req.headers.get("Content-Length") || 0) > most) return null;
   const text = await req.text();
   if (text.length > most) return null;
@@ -400,7 +444,7 @@ async function report(req, db, now) {
       ? db.prepare(`DELETE FROM group_uses WHERE device = ?1 AND gid NOT IN (${have.map((_, i) => "?" + (i + 2)).join(", ")})`).bind(b.id, ...have)
       : db.prepare("DELETE FROM group_uses WHERE device = ?1").bind(b.id),
     ...have.map((g) =>
-      db.prepare("INSERT INTO group_uses (device, gid, day) VALUES (?1, ?2, ?3) ON CONFLICT (device, gid) DO UPDATE SET day = ?3").bind(b.id, g, today),
+      db.prepare("INSERT INTO group_uses (device, gid, day, first) VALUES (?1, ?2, ?3, ?3) ON CONFLICT (device, gid) DO UPDATE SET day = ?3").bind(b.id, g, today),
     ),
   ];
   await db.batch(steps);
@@ -420,10 +464,10 @@ async function like(req, db, now) {
     b.on === false
       ? [db.prepare("DELETE FROM group_likes WHERE device = ?1 AND gid = ?2").bind(b.id, b.group)]
       : [
-          db.prepare("INSERT OR IGNORE INTO group_likes (device, gid) VALUES (?1, ?2)").bind(b.id, b.group),
+          db.prepare("INSERT OR IGNORE INTO group_likes (device, gid, day) VALUES (?1, ?2, ?3)").bind(b.id, b.group, day(now)),
           ...(b.web === true
             ? []
-            : [db.prepare("INSERT INTO group_uses (device, gid, day) VALUES (?1, ?2, ?3) ON CONFLICT (device, gid) DO UPDATE SET day = ?3").bind(b.id, b.group, day(now))]),
+            : [db.prepare("INSERT INTO group_uses (device, gid, day, first) VALUES (?1, ?2, ?3, ?3) ON CONFLICT (device, gid) DO UPDATE SET day = ?3").bind(b.id, b.group, day(now))]),
         ],
   );
   const row = await db.prepare("SELECT COUNT(*) AS n FROM group_likes WHERE gid = ?1").bind(b.group).first();
@@ -616,7 +660,7 @@ function row(r, n, t) {
 }
 
 // AGENT is the agent's card's mark: a terminal, in the ink's colour
-const HEART = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5s-7.5-4.6-9.3-9.2C1.4 8 3.4 4.5 6.9 4.5c2.1 0 3.6 1.2 5.1 3 1.5-1.8 3-3 5.1-3 3.5 0 5.5 3.5 4.2 6.8-1.8 4.6-9.3 9.2-9.3 9.2z"/></svg>`;
+export const HEART = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5s-7.5-4.6-9.3-9.2C1.4 8 3.4 4.5 6.9 4.5c2.1 0 3.6 1.2 5.1 3 1.5-1.8 3-3 5.1-3 3.5 0 5.5 3.5 4.2 6.8-1.8 4.6-9.3 9.2-9.3 9.2z"/></svg>`;
 const AGENT = `<svg class="ag" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="M7.5 10l3 2.5-3 2.5M12.5 15h4"/></svg>`;
 
 // STAGE plays the group as magpie's Routing page plays a request: a magpie
@@ -708,7 +752,7 @@ const MORE = `(()=>{const b=document.getElementById("more"),m=document.getElemen
 
 // THEME is the site's theme pick, as its pages run it, before the page
 // draws
-const THEME = `(()=>{let m="system";try{m=localStorage.getItem("theme")||"system"}catch{}const q=matchMedia("(prefers-color-scheme: dark)");const a=()=>{const t=m==="system"?(q.matches?"dark":"light"):m;document.documentElement.dataset.theme=t;document.querySelector('meta[name="theme-color"]').content=t==="dark"?"#0b0b0c":"#fafafa"};q.addEventListener("change",()=>m==="system"&&a());a()})();`;
+export const THEME = `(()=>{let m="system";try{m=localStorage.getItem("theme")||"system"}catch{}const q=matchMedia("(prefers-color-scheme: dark)");const a=()=>{const t=m==="system"?(q.matches?"dark":"light"):m;document.documentElement.dataset.theme=t;document.querySelector('meta[name="theme-color"]').content=t==="dark"?"#0b0b0c":"#fafafa"};q.addEventListener("change",()=>m==="system"&&a());a()})();`;
 
 const STYLE = `
 body { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; }
@@ -791,8 +835,9 @@ dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
 .rt-cap { box-sizing: border-box; margin: 16px 0 0; padding-top: 12px; border-top: 1px solid var(--line); min-height: calc(3.2em + 13px); font-size: 14px; line-height: 1.6; color: var(--ink); overflow-wrap: anywhere; }
 .rt-cap.in { animation: rtin .3s cubic-bezier(.23, 1, .32, 1); }
 @keyframes rtin { from { opacity: 0; transform: translateY(4px); } }
-.mc { display: inline-flex; align-items: center; gap: 6px; height: 22px; max-width: 100%; padding: 0 9px 0 6px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); font-size: 12.5px; color: var(--ink2); white-space: nowrap; transition: border-color .2s ease, color .2s ease; }
+.mc { display: inline-flex; align-items: center; gap: 6px; height: 22px; max-width: 100%; padding: 0 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); font-size: 12.5px; color: var(--ink2); white-space: nowrap; transition: border-color .2s ease, color .2s ease; }
 .mc .ic { width: 14px; height: 14px; flex: none; }
+.mc > .ic:first-child { margin-left: -3px; }
 .mc .ic.t { display: grid; place-items: center; border-radius: 4px; background: var(--bg2); font-size: 9px; font-weight: 600; }
 .mc .mn { overflow: hidden; text-overflow: ellipsis; }
 .mc .eff, .mc .ix { color: var(--ink3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
@@ -853,7 +898,7 @@ details .btn { height: 34px; font-size: 14px; }
 @media (max-width: 480px) { .card { padding: 28px 20px 22px; border-radius: 16px; } dl > div { grid-template-columns: 1fr; gap: 4px; } }
 `;
 
-function headers(nonce, cache) {
+export function headers(nonce, cache) {
   return {
     "Content-Type": "text/html; charset=utf-8",
     // no-transform: Cloudflare's injected beacon would be a script the
@@ -912,7 +957,7 @@ const set=on=>b.setAttribute("aria-pressed",on?"true":"false");set(list().includ
 b.addEventListener("click",()=>{if(busy)return;busy=true;const on=b.getAttribute("aria-pressed")!=="true",was=n.textContent;set(on);n.textContent=String(Math.max(0,+was+(on?1:-1)));b.classList.remove("pop");if(on){void b.offsetWidth;b.classList.add("pop")}
 fetch("/api/groups/like",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:me,group:g,on,web:true})}).then(r=>r.ok?r.json():Promise.reject(r.status)).then(j=>{n.textContent=String(j.likes);put(L,JSON.stringify(list().filter(x=>x!==g).concat(on?[g]:[]).slice(-500)))}).catch(()=>{set(!on);n.textContent=was}).finally(()=>{busy=false})})})();`;
 
-const COPY = `(()=>{const b=document.getElementById("copy"),p=document.getElementById("text");if(!b||!p)return;b.addEventListener("click",()=>{navigator.clipboard.writeText(p.textContent).then(()=>{const was=b.textContent;b.textContent=b.dataset.done;setTimeout(()=>{b.textContent=was},1600)})})})();`;
+export const COPY = `(()=>{const b=document.getElementById("copy"),p=document.getElementById("text");if(!b||!p)return;b.addEventListener("click",()=>{navigator.clipboard.writeText(p.textContent).then(()=>{const was=b.textContent;b.textContent=b.dataset.done;setTimeout(()=>{b.textContent=was},1600)})})})();`;
 
 // page answers usemagpie.ai/g/<id> and /groups, or null for another path
 export async function page(req, env, now = Date.now()) {

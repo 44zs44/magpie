@@ -12,7 +12,6 @@ import (
 // Library (SSNQT on X). A new agent fails TestEveryAgentInLibrary until it
 // gets a target or a line here.
 var noLibrary = map[string]string{
-	"claude-science":    "not looked at (#5897)",
 	"openchamber":       "not looked at (#5897)",
 	"mothx":             "not looked at (#5897)",
 	"penguin":           "not looked at (#5897)",
@@ -37,9 +36,12 @@ var noLibrary = map[string]string{
 	"newmax":            "not looked at (#5897)",
 	"popagent":          "has its own MCP servers and skills folder settings, not looked at (#5897)",
 	"raycast":           "not looked at (#5897)",
+	"tinycast":          "has its own MCP servers in its Settings, not looked at (#5897)",
+	"wox":               "has its own MCP servers and skills in its AI settings, not looked at (#5897)",
+	"copilot-app":       "reads Copilot CLI's ~/.copilot, whose row the Library has; what the app reads there not looked at (#5897)",
 	"kirocrew":          "not looked at (#5897)",
 	"t3code":            "not looked at (#5897)",
-	"orca":              "runs Codex and Claude Code, which have their own",
+	"orca":              "runs Codex and Claude Code, which have their own; Claude Code's target writes the accounts Orca manages too (agent.OrcaClaudeConfigs)",
 	"snow":              "not looked at (#5897)",
 	"aionui":            "not looked at (#5897)",
 	"cherrystudio":      "not looked at (#5897)",

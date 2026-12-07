@@ -78,9 +78,10 @@ async function loadGatewayKeys() {
   }
 }
 
-// refreshGatewayKeys reads the keys again for what each has used of its
-// limits, which only a visit to the page read before: left open, a reset
-// key's line said $0.00 however much was spent after it (Young on Discord).
+// refreshGatewayKeys reads the keys again for what each has used, of its
+// limits and in all, which only a visit to the page read before: left
+// open, a reset key's line said $0.00 however much was spent after it
+// (Young on Discord).
 // It runs as the page is drawn again (the window back, a Refresh) and on
 // a timer while the page is in sight; the list is drawn again only when
 // it changed, and not while a key is being added, renamed or its limit
@@ -99,14 +100,15 @@ async function refreshGatewayKeys() {
   if (gatewayKeyDraft === null && gatewayLimit === null && !$("#gatewayKeys .rename-in")) renderGatewayKeys();
 }
 // the timer: only while the Gateway page is in sight, as a look with
-// nothing to do wakes the web content process all the same (#3185)
+// nothing to do wakes the web content process all the same (#3185), and
+// while a key is on, as each on key's spend line can change
 let gatewayKeysTick = 0;
 function gatewayKeysTicks() {
   const page = $("#view-gateway");
   if (!page || page.hidden || document.hidden) { clearInterval(gatewayKeysTick); gatewayKeysTick = 0; return; }
   gatewayKeysTick ||= setInterval(() => {
     if ($("#view-gateway").hidden || document.hidden) return gatewayKeysTicks();
-    if (view === "gateway" && gatewayKeys?.some((k) => !k.off && keyUsed(k).length)) refreshGatewayKeys();
+    if (view === "gateway" && gatewayKeys?.some((k) => !k.off)) refreshGatewayKeys();
   }, 15e3);
 }
 
@@ -135,7 +137,10 @@ async function gatewayKeyAction(action, body) {
 }
 
 function gatewayRename(k) {
-  const b = el("button", "n rename", k.name);
+  // the key's name is the user's own label (own-name): Hide accounts
+  // hides an address in it only, not a name that reads as an account's
+  // login (0xBCD18E on X)
+  const b = el("button", "n rename own-name", k.name);
   b.title = t("Rename");
   b.onclick = () => {
     const i = input(k.name, t("Name"));
@@ -235,7 +240,7 @@ function renderGatewayKeys() {
     // the copy sits by the key it copies (the owner: stranded among the
     // badges it read as nobody's); Rotate and Remove wait in the row's menu
     row.append(tick, gatewayRename(k), el("span", "plan mono", k.masked), copyCallerKeyBtn(k), el("span", "grow"), ...(k.browser ? [gatewayBrowserTag()] : k.readOnly ? [gatewayReadOnlyTag()] : k.admin && gatewayKeyCanAdmin(k) ? [gatewayAdminTag(k)] : []), ...(k.memory && gatewayKeyCanAdmin(k) ? [gatewayMemoryTag()] : []), gatewayModelsBadge(k), ...gatewayKeptOutBadge(k), ...gatewayMCPBadge(k), gatewayQuotasBadge(k), ...(k.browser || k.readOnly ? [] : [gatewayConcurrencyBadge(k), ...gatewaySessionsBadge(k), gatewayTierBadge(k), gatewayRoutingBadge(k), gatewayRedactBadge(k)]), gatewayLimitBadge(k), gatewayKeyMore(k));
-    const under = gatewayLimit?.id === k.id ? [gatewayLimitEditor(k)] : keyUsed(k).map((u) => gatewayLimitLine(k, u));
+    const under = gatewayLimit?.id === k.id ? [gatewayLimitEditor(k)] : [...keyUsed(k).map((u) => gatewayLimitLine(k, u)), ...gatewaySpendLine(k)];
     if (under.length) row.classList.add("with-limit"), row.append(...under);
     list.append(row);
   }
@@ -622,7 +627,8 @@ async function gatewayAccountGroupsEditor() {
         e.preventDefault();
         e.stopPropagation();
         if (pick.classList.contains("open")) return closeProtoMenu();
-        const opts = (accounts || []).map((a) => ({ v: a.id, name: a.name, note: a.plan ? a.providerName + " · " + planName(a.plan) : a.providerName, literalName: true }));
+        // a Remote magpie's own accounts hold a key, not a group
+        const opts = (accounts || []).filter((a) => !a.remote).map((a) => ({ v: a.id, name: a.name, note: a.plan ? a.providerName + " · " + planName(a.plan) : a.providerName, literalName: true }));
         // one signed out since stays, matching nothing, until it is unticked
         for (const v of g.accounts) if (!opts.some((o) => o.v.toLowerCase() === v.toLowerCase())) opts.push({ v, name: v, note: "Not signed in now", literalName: true });
         openProtoMenu(pick, opts, [...g.accounts], (picked) => {
@@ -727,13 +733,15 @@ function gatewayModelsBadge(k) {
     // names (#905): a provider none of whose accounts is picked is used on
     // every one, and its unticked accounts say so (#2077: unticking all of
     // Codex's left Codex's models served)
-    const named = new Set(as.flatMap((v) => v.startsWith("@") ? (groups || []).find((g) => "@" + g.id === v)?.accounts || [] : [v]).map((v) => v.split("/")[0].toLowerCase()));
+    // (a Remote magpie's own account, "<remote>/<provider>/<id>", names
+    // "<remote>/<provider>")
+    const named = new Set(as.flatMap((v) => v.startsWith("@") ? (groups || []).find((g) => "@" + g.id === v)?.accounts || [] : [v]).map((v) => v.slice(0, v.lastIndexOf("/")).toLowerCase()));
     // a provider the key's models leave out is used on none of its
     // accounts: with no model picked, every provider no account is
     // picked of (access.HeldModels)
     const modelsReach = (pid) => ms.some((m) => {
-      const head = m.split("/")[0].toLowerCase();
-      return head === pid || head.includes("*");
+      const l = m.toLowerCase(), head = l.split("/")[0];
+      return l.startsWith(pid + "/") || head.includes("*") || pid.startsWith(head + "/") && l === head + "/*";
     });
     for (const a of accounts || []) {
       accountsSet.add(a.id);
@@ -744,7 +752,9 @@ function gatewayModelsBadge(k) {
           : t("Not used: no {provider} model or account is picked", { provider: a.providerName }))
         : a.plan ? a.providerName + " · " + planName(a.plan) : a.providerName;
       const o = { v: a.id, name: a.name, note, literalName: true };
-      ofProvider.set(a.provider, [...(ofProvider.get(a.provider) || []), o]);
+      // a Remote magpie's own accounts after that remote's models
+      const under = a.remote || a.provider;
+      ofProvider.set(under, [...(ofProvider.get(under) || []), o]);
     }
     let listed = "";  // the provider whose models the list is in
     const endBlock = () => {
@@ -770,7 +780,7 @@ function gatewayModelsBadge(k) {
       }
       if (!seen.has(m.provider)) {
         seen.add(m.provider);
-        opts.push({ v: m.provider + "/*", name: t("Every {provider} model", { provider: m.providerName }), note: m.provider + "/*", literalName: true });
+        opts.push({ v: m.provider + "/*", find: m.provider + "/*", name: t("Every {provider} model", { provider: m.providerName }), note: m.provider + "/*", literalName: true });
       }
       // a decision model (Jev, Clef…) no agent lists: a routing group
       // asks it whatever the key may use, and the key may ask it itself
@@ -784,7 +794,7 @@ function gatewayModelsBadge(k) {
     for (const m of bare || []) {
       if (seen.has(m.provider)) continue;
       seen.add(m.provider);
-      opts.push({ v: m.provider + "/*", name: t("Every {provider} model", { provider: m.providerName }), note: m.provider + "/*", literalName: true });
+      opts.push({ v: m.provider + "/*", find: m.provider + "/*", name: t("Every {provider} model", { provider: m.providerName }), note: m.provider + "/*", literalName: true });
       for (const o of ofProvider.get(m.provider) || []) opts.push(o);
       ofProvider.delete(m.provider);
     }
@@ -855,7 +865,8 @@ function gatewayModelsBadge(k) {
 
 // isKeptOut: an account entry "<provider>/!<id>" keeps that account out
 // (access.ExcludeMark): the key uses every other, those signed in later too
-const isKeptOut = (a) => /^[^/]+\/!./.test(a) || a.startsWith("!@");
+// (and "<remote>/<provider>/!<id>", one of a Remote magpie's own)
+const isKeptOut = (a) => /^[^/]+(\/[^/!][^/]*)?\/!./.test(a) || a.startsWith("!@");
 // keptIn is the account a kept-out entry names, "<provider>/<id>"
 const keptIn = (a) => a.startsWith("!@") ? a.slice(1) : a.replace("/!", "/");
 
@@ -871,7 +882,7 @@ async function gatewayKeptOutPick(k, anchor) {
   if (!anchor.isConnected) return;
   const opts = [{ v: "", name: "No account kept out", note: "" }];
   for (const a of accounts || []) {
-    const slash = a.id.indexOf("/");
+    const slash = a.id.lastIndexOf("/");
     opts.push({ v: a.id.slice(0, slash) + "/!" + a.id.slice(slash + 1), name: a.name, note: a.plan ? a.providerName + " · " + planName(a.plan) : a.providerName, literalName: true });
   }
   // a group kept out, each of its accounts as they are now (LeiWang_2000 on X)
@@ -1343,6 +1354,25 @@ function gatewayLimitLine(k, u) {
   return line;
 }
 
+// gatewaySpendLine says what a key has used today, this month and in
+// all, limited or not (CorrectRoad on X: each key's spend in dollars, as
+// sub2api shows it): its tokens as a limit counts them, and their cost at
+// the Usage page's prices, in its currency. A key never used says nothing.
+const SPEND_WINDOWS = [["today", "Today"], ["month", "This month"], ["total", "In all"]];
+function gatewaySpendLine(k) {
+  if (!k.spend?.total?.calls) return [];
+  const line = el("div", "key-spend");
+  for (const [w, name] of SPEND_WINDOWS) {
+    const x = k.spend[w] || {}, cost = x.calls ? fmtCost(x) : "";
+    const seg = el("span", "", el("span", "ks-when", t(name)));
+    seg.append(" " + (x.calls ? t("{n} tokens", { n: fmtN(x.tokens) }) + (cost ? " · " + cost : "") : "—"));
+    seg.title = t(x.calls === 1 ? "{n} call" : "{n} calls", { n: x.calls || 0 })
+      + (x.unpriced ? "\n" + t("{n} calls without a known price aren't in the cost", { n: x.unpriced }) : "");
+    line.append(seg);
+  }
+  return [line];
+}
+
 // gatewayLimitEditor stages a key's limit: nothing is sent until Save.
 function gatewayLimitEditor(k) {
   const d = gatewayLimit;
@@ -1524,16 +1554,18 @@ function gatewayLimitEditor(k) {
       if (m.group) continue;
       if (!seen.has(m.provider)) {
         seen.add(m.provider);
-        opts.push({ v: m.provider + "/*", name: t("Every {provider} model", { provider: m.providerName }), note: m.provider + "/*", literalName: true });
+        opts.push({ v: m.provider + "/*", find: m.provider + "/*", name: t("Every {provider} model", { provider: m.providerName }), note: m.provider + "/*", literalName: true });
       }
-      opts.push({ v: m.id, name: m.name, note: m.id, literalName: true });
+      opts.push({ v: m.id, find: m.id, name: m.name, note: m.id, literalName: true });
     }
     for (const v of d.models) if (!opts.some((o) => o.v === v)) opts.push({ v, name: v, note: "Not served now", literalName: true });
+    // a relay's hundreds are narrowed as the key's own list is (Norharbor_
+    // on X): by a model's name or its id
     openProtoMenu(models, opts, [...d.models], (picked) => {
       d.models = picked;
       paintModels();
       update();
-    }, "Models this limit counts", "sess-menu");
+    }, "Models this limit counts", "sess-menu", "left", false, "Search models");
   };
   days.oninput = () => { d.days = days.value; update(); };
   hours.oninput = () => { d.hours = hours.value; update(); };
@@ -1651,3 +1683,58 @@ function askResetLimit(k, n) {
   $("#modal").classList.add("lib");
   cancel.focus({ preventScroll: true });
 }
+
+// A rest's line on a key's or an account's row (the providers' editor,
+// keyspend.js, gateway keys): the gateway's rests, worded here beside the
+// gateway's keys rather than in app.js (its budget, core_budget_test.go).
+// restShown: a rest in force, or a rate limit or quota whose rest ended
+// before the limit did (r.notice, gateway.LimitNotice, @eachg0 on X):
+// shown till the time the vendor named, or, with none, till the gateway
+// drops it once the account or key answers again
+const restShown = (r) => !!r && (r.notice && !(Date.parse(r.until) > 0) || new Date(r.until) > Date.now());
+// a rest's line: why, till when, the vendor's words, Try now (#1869). A
+// notice says when the limit resets, or since when, and has no Try now:
+// nothing rests. The chip is the line (canlee886 on X, 12-04: agy's
+// "Third-party quota reached. Please switch to Gemini models…" beside
+// each model's chip made the account's row tall): the vendor's words, what
+// the rest means and what Try now does are its .hint lines, which rest
+// out of sight where there is hover and settingshints.js shows whole in
+// its card (.hint-row); a touch screen keeps the vendor's words in place.
+// An account its vendor disabled for its terms (by "disabled", Rest.Vendor)
+// says so, with no time: it is out until Check again or Remove (canlee886
+// on X: one of two agy accounts banned, and no row said which).
+function restLineOf(r, model, title, name, lifted) {
+  const e = Date.parse(r.until) > 0, why = (r.status ? r.status + " " : "") + t(keyFail(r)), time = restBack(r.notice && !e ? r.at : r.until), off = r.by === "disabled" && !r.notice;
+  const s = el("span", "key-rest" + (off ? " off" : ""), off ? t("Disabled by {vendor}", { vendor: r.vendor || t("the vendor") }) : r.notice ? (model ? model + " " : "") + t(e ? "{why} · resets at {time}" : "{why} since {time}", { why, time }) : (model ? t("{model} resting · {why} · back at {time}", { model, why, time }) : t("Resting · {why} · back at {time}", { why, time })) + (r.probed ? " · " + t("checked in the background, back as soon as it answers") : ""));
+  if (off) title = t("The gateway leaves this account out until you check it again or remove it. Appeal with {vendor} first.", { vendor: r.vendor || t("the vendor") });
+  const go = el("button", "text key-unrest", t(off ? "Check again" : "Try now"));
+  go.onclick = async (e) => {
+    e.stopPropagation();
+    go.classList.add("busy");
+    try {
+      await api("gateway/unrest", { key: r.key });
+      lifted();
+      renderProviders();
+      status(t("{key} is asked again from the next request", { key: name }), "ok");
+    } catch (err) { go.classList.remove("busy"); statusErr(err); }
+  };
+  // its .hint lines: .key-rest-said, then .key-rest-why (what the rest
+  // means, and what Try now does)
+  const line = el("div", "key-rest-line hint-row", s), add = (c, x) => line.append(el("span", "hint key-rest-" + c, x));
+  if (r.error) add("said", r.error);
+  add("why", r.notice ? t(e ? "The gateway asks it again; this shows until the limit resets" : "The gateway asks it again; this shows until a request on it is answered") : title);
+  // a key reaches the card: a notice has no Try now to stop on
+  if (r.notice) s.tabIndex = 0;
+  else line.append(go), add("why", t(off ? "The next request asks it again. Refused again, it stays out." : "Ends the rest: the next request asks it again. Refused again, it rests again."));
+  return line;
+}
+
+const accountRestLines = (p, user) => {
+  const u = String(user).toLowerCase(), rs = p.accountRests?.[u] || [];
+  return rs.filter(restShown).map((r) => restLineOf(r, r.model, r.model ? t("Until then {model} goes to another account; its other models are used as before", { model: r.model }) : t("The gateway passes this account over until then, and tries the next one"), r.model ? r.model + " · " + shownText(p, user) : shownText(p, user), () => p.accountRests[u] = rs.filter((x) => x !== r)));
+};
+
+// a key's rest, worded as the Routing page words a failure
+const KEY_FAIL = { rate: "rate limited", credit: "out of credit", quota: "quota used up", other: "failed", auth: "sign-in required", verify: "needs verification", refused: "refused (safety filter)", proxy: "proxy not reachable", slow: "slow to start", suspended: "suspended by the vendor", restricted: "restricted by the vendor" };
+// Rest.Rate: the vendor called it a rate limit
+const keyFail = (r) => r.why === "quota" && r.rate ? KEY_FAIL.rate : KEY_FAIL[r.why] || "failed";

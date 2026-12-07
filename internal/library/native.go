@@ -14,8 +14,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/pelletier/go-toml/v2"
 	"github.com/tidwall/gjson"
+
+	"github.com/yetone/magpie/internal/edit"
 )
 
 // What the agents' own plugins and packages declare (jinpwng, #7244). A
@@ -217,7 +218,7 @@ func codexNative() []NativePlugin {
 	var conf codexConf
 	if raw, err := os.ReadFile(filepath.Join(home, "config.toml")); err == nil {
 		// one that doesn't parse says nothing of enabled or sources
-		if toml.Unmarshal(raw, &conf) != nil {
+		if edit.UnmarshalTOML(raw, &conf) != nil {
 			conf = codexConf{}
 		}
 	}
@@ -229,7 +230,8 @@ func codexNative() []NativePlugin {
 		projects = codexProjects(conf.Projects)
 	}
 	for _, m := range markets {
-		if !m.IsDir() || strings.HasPrefix(m.Name(), ".") {
+		// magpie's own, its library's plugins (plugin_native.go)
+		if !m.IsDir() || strings.HasPrefix(m.Name(), ".") || m.Name() == nativeMarket {
 			continue
 		}
 		plugins, _ := os.ReadDir(filepath.Join(cache, m.Name()))
@@ -311,7 +313,7 @@ func codexProjects(trust map[string]struct {
 				continue
 			}
 			var c codexConf
-			if toml.Unmarshal(raw, &c) != nil {
+			if edit.UnmarshalTOML(raw, &c) != nil {
 				continue // one that doesn't parse says nothing
 			}
 			for id, v := range c.Plugins {
@@ -581,7 +583,7 @@ func claudeNative() []NativePlugin {
 	var out []NativePlugin
 	for _, id := range slices.Sorted(maps.Keys(doc.Plugins)) {
 		name, market, ok := strings.Cut(id, "@")
-		if !ok || name == "" {
+		if !ok || name == "" || market == nativeMarket {
 			continue
 		}
 		for _, e := range doc.Plugins[id] {

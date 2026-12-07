@@ -218,8 +218,9 @@ type Request struct {
 	// another machine than the one the tools run on (envElsewhereNote).
 	envElsewhere bool
 	// envInTurns: that working directory is named in a message (Claude
-	// Code's environment as a {role: "system"} message), not in the
-	// caller's instructions (envTurnsNote).
+	// Code's environment as a {role: "system"} message, or as a
+	// <system-reminder> in the user's turn), not in the caller's
+	// instructions (envTurnsNote).
 	envInTurns bool
 	// envDir: that working directory, as the caller names it.
 	envDir string
@@ -302,6 +303,12 @@ type Request struct {
 	// false included, as OpenCode's own do: Zen's free tier
 	// (zenFreeTools).
 	strictSaid bool
+
+	// openCodeOut, when not 0, has a Chat request's body go as OpenCode
+	// 2.4.4 sends it (openCodeChatBody), with this max_completion_tokens
+	// when the client named none: Zen's free tier and Go's free models
+	// (zenPrompt).
+	openCodeOut int
 
 	// subagent: the request is from a subagent the agent started, as
 	// Claude Code (x-claude-code-agent-id) and Codex (collab_spawn) tell
@@ -623,9 +630,10 @@ type Usage struct {
 	// conversation, which their own replies couldn't (cUsage's
 	// MagpieDeferred): billed with this one, never told as its prompt
 	Deferred *Usage `json:"deferred,omitempty"`
-	// Estimated is how much of Input and Output above is a plugin's
-	// estimate rather than its vendor's count (cUsage's MagpieEstimated,
-	// plugins#1615): told to the client, never booked (real, billed)
+	// Estimated is how much of the counts above is a plugin's estimate
+	// rather than its vendor's count (cUsage's MagpieEstimated,
+	// plugins#1615; aUsage's Estimated, its cache too, plugins#1917):
+	// told to the client, never booked (real, billed)
 	Estimated *Usage `json:"estimated,omitempty"`
 	// Credits is what the reply said the request cost in its plan's own
 	// credits, nil when it said none: WorkBuddy's usage.credit, the
@@ -696,6 +704,10 @@ func (u Usage) real() Usage {
 	if e := u.Estimated; e != nil {
 		u.Input = max(u.Input-e.Input, 0)
 		u.Output = max(u.Output-e.Output, 0)
+		// a window told as read or written (aUsage's Estimated)
+		u.CacheRead = max(u.CacheRead-e.CacheRead, 0)
+		u.CacheWrite = max(u.CacheWrite-e.CacheWrite, 0)
+		u.CacheWrite1h = min(u.CacheWrite1h, u.CacheWrite)
 		u.Estimated = nil
 	}
 	return u

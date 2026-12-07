@@ -122,7 +122,7 @@ type Session struct {
 	// Gateway: seen only through magpie's gateway, with no file of the
 	// agent's on this computer (external.go)
 	Gateway       bool          `json:"gateway,omitempty"`
-	Agent         string        `json:"agent"` // magpie agent id: claude, codex, opencode, pi, omp, zcode, dsh, cline, qoder, qoder-cn, grok, workbuddy, workbuddy-ai, codebuddy, droid, cursor, hermes, alma, openmausbot, catpaw, liveagent, kimi, agy, dim
+	Agent         string        `json:"agent"` // magpie agent id: claude, codex, opencode, pi, omp, zcode, dsh, cline, qoder, qoder-cn, grok, workbuddy, workbuddy-ai, codebuddy, droid, cursor, hermes, alma, openmausbot, catpaw, liveagent, kimi, agy, dim, devin
 	ID            string        `json:"id"`
 	Cwd           string        `json:"cwd"`
 	Title         string        `json:"title"` // the name it was given, else the agent's own title, else the first prompt
@@ -1083,7 +1083,8 @@ func allFilesWith(kept *filesKept, zcode func() []file) []file {
 	lists = append(lists, openCodeFiles(), piFiles(), raftFiles(), cindyFiles(), stepcodeFiles(), agyFold(wslFiles("pi", "raft", "omp", "stepcode", "kimi", "antigravity", "agy")), zcode())
 	lists = append(lists, dshFiles(), clineFiles(), ccFiles("qoder", QoderDir("qoder")), ccFiles("qoder-cn", QoderDir("qoder-cn")),
 		grokFiles(), workbuddyFiles(), workbuddyAIFiles(), codebuddyFiles(), droidFiles(), ompFiles(), cursorFiles(), hermesFiles(), almaFiles(), openmausbotFiles(), catpawFiles(), dimFiles(), liveagentFiles(), kimiFiles(), agyFiles(),
-		antigravityFiles()) // #2190
+		antigravityFiles(), // #2190
+		devinFiles())       // cryingLiu on X
 	// each lister asked Reads already; a file listed under another
 	// agent's name is held to that agent too
 	return allowed(kept.distinct(lists...))
@@ -1177,7 +1178,7 @@ func Dirs() []string {
 	out := ClaudeDirs()
 	out = append(out, CodexDirs()...)
 	var named []os.FileInfo
-	for _, d := range []struct{ dir, sessions string }{
+	dirs := []struct{ dir, sessions string }{
 		{OpenCodeDir(), OpenCodeDir()},
 		{PiDir(), PiDir()},
 		{SlockDir(), filepath.Join(SlockDir(), "agents")},
@@ -1205,8 +1206,11 @@ func Dirs() []string {
 		{KimiCodeDir(), kimiSessions()},
 		{AntigravityAppDir(), antigravityConversations()},
 		{AntigravityInsidersDir(), filepath.Join(AntigravityInsidersDir(), "conversations")},
-		{AgyDir(), filepath.Join(AgyDir(), "brain")},
-	} {
+	}
+	for _, d := range agySessionDirs() {
+		dirs = append(dirs, struct{ dir, sessions string }{d, filepath.Join(d, "brain")})
+	}
+	for _, d := range dirs {
 		if _, err := os.Stat(d.sessions); err != nil {
 			continue
 		}
@@ -1220,10 +1224,24 @@ func Dirs() []string {
 		}
 		out = append(out, d.dir)
 	}
+	// Devin CLI's, where either of its stores is
+	for _, d := range DevinCLIDirs() {
+		if fileExists(filepath.Join(d, "sessions.db")) || dirOK(filepath.Join(d, "sessions")) {
+			out = append(out, d)
+		}
+	}
 	// Cindy's Pi sessions, by their own folder: Cindy's is the app's
 	// whole data
 	for _, d := range cindySessionDirs() {
-		if _, err := os.Stat(d); err == nil {
+		for _, p := range []string{d, cindyRunsDir(d)} {
+			if _, err := os.Stat(p); err == nil {
+				out = append(out, p)
+			}
+		}
+	}
+	// and the Codex homes it runs Codex in
+	for _, d := range cindyCodexDirs() {
+		if dirOK(filepath.Join(d, "sessions")) || dirOK(filepath.Join(d, "archived_sessions")) {
 			out = append(out, d)
 		}
 	}
@@ -1290,7 +1308,16 @@ func listCodexFiles() []file {
 	}
 	// one folder's listing is the whole of it: copied, it was ~65 MB of
 	// what eight Sessions polls allocated
-	return distinctPaths(concatKept("codex", lists...))
+	cindy := cindyCodexFiles()
+	if len(cindy) == 0 {
+		return distinctPaths(concatKept("codex", lists...))
+	}
+	// Cindy's after the user's own: a thread the user goes on with in
+	// Cindy is copied from its Codex home into Cindy's, under the same
+	// name (Cindy's copyExternalRolloutAtomically), and a copy that holds
+	// no more than the user's own is the user's own; one Cindy went on
+	// with holds the copied calls and is kept for them (distinctCodexFiles)
+	return distinctCodexFiles(distinctPaths(concatKept("codex", append(lists, cindy...)...)))
 }
 
 // CodexDirs are every Codex folder of the user's, CodexDir first.
@@ -2313,6 +2340,10 @@ func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle fun
 	for _, f := range fs {
 		s.ReadOnly = s.ReadOnly || f.readOnly
 	}
+	// a Codex or agy session Cindy ran is Cindy's, as its calls are
+	if (s.Agent == "codex" || s.Agent == "agy") && cindyRan(cindyRoots(), s.Agent, s.Path) {
+		s.App = "cindy"
+	}
 	s.ID = sessionID(fs)
 	s.Subs = subIDs(fs, s.ID)
 	var custom, named, first string
@@ -2440,6 +2471,8 @@ func parserFor(agent string) sessionParser {
 		return sessionParser{grow: parseDim}
 	case "liveagent":
 		return sessionParser{whole: parseLiveAgent}
+	case "devin":
+		return sessionParser{whole: parseDevin}
 	case "opencode", "zcode":
 		return sessionParser{whole: parseOpenCode}
 	case "dsh":

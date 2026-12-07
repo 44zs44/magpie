@@ -35,6 +35,10 @@ func TestMain(m *testing.M) {
 		if pad := os.Getenv("FAKE_IMAGE_PAD"); pad != "" {
 			imagePad, _ = strconv.Atoi(pad)
 		}
+		// FAKE_SENT_WAIT: sentWait, Enter's spacing in send
+		if d, err := time.ParseDuration(os.Getenv("FAKE_SENT_WAIT")); err == nil {
+			sentWait = d
+		}
 		// FAKE_TYPED: typedHead and typedTail, in bytes
 		if h, t, ok := strings.Cut(os.Getenv("FAKE_TYPED"), ","); ok {
 			typedHead, _ = strconv.Atoi(h)
@@ -444,7 +448,8 @@ func fakeClaude(args []string) {
 	var mu sync.Mutex
 	var typed, drawn, paste strings.Builder
 	pasting, taking, pasted := false, false, 0
-	pastes := 0 // the message's pastes so far
+	pastes := 0    // the message's pastes so far
+	swallowed := 0 // Enters swallowed (FAKE_SWALLOW)
 	take := func(text, draw string) {
 		typed.WriteString(text)
 		drawn.WriteString(draw)
@@ -552,6 +557,19 @@ func fakeClaude(args []string) {
 		if taking {
 			mu.Unlock()
 			continue
+		}
+		// FAKE_SWALLOW: that many Enters ("all": every one) are taken
+		// as part of a paste still being taken in, as a slow machine's
+		// Claude Code takes them (#6126); "exit": it ends on the first
+		if sw := os.Getenv("FAKE_SWALLOW"); sw != "" {
+			if sw == "exit" {
+				os.Exit(3)
+			}
+			if n, err := strconv.Atoi(sw); sw == "all" || err == nil && swallowed < n {
+				swallowed++
+				mu.Unlock()
+				continue
+			}
 		}
 		line := typed.String()
 		asTyped := line // what the transcript records, as Claude Code does (fakeUserRow)
@@ -940,6 +958,46 @@ func TestShimCutMessageIsUnpastable(t *testing.T) {
 	}
 }
 
+// A message whose Enters Claude Code takes as part of a paste it still
+// takes in is sent all the same: send presses Enter for longer than four
+// tries (sentTries). The window was 4 x 3s whatever the paste weighed, and
+// a 256KB whole-conversation paste, or a 7-line one on a slow ARM64 box,
+// ended in a 502 (#6126).
+func TestShimSendsWhileAPasteIsTakenIn(t *testing.T) {
+	msg := "S-HEAD " + strings.Repeat("filler words ", 400) + " S-TAIL"
+	out := runShim(t, []string{"FAKE_SWALLOW=6", "FAKE_SENT_WAIT=100ms"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 3)
+	if r := out[2]; r["type"] != "result" || r["is_error"] != false || !strings.Contains(fmt.Sprint(out[1]["message"]), "S-TAIL") {
+		t.Fatalf("a message sent on its seventh Enter ended %v, want answered", out)
+	}
+}
+
+// A message Claude Code never sends, or ends on, ends the turn in an
+// error that begins Unpastable, which the bridge asks again as claude -p:
+// it was an exit with no result, a 502 whose error ended in the prompt's
+// own words, a diff the user had pasted (alien_jambob on X). The error
+// says what happened and none of the message.
+func TestShimUntakenMessageIsUnpastable(t *testing.T) {
+	msg := "diff --git a/internal/maintenance/backup/section_test.go\n" + strings.Repeat("+	t.Run(PRIVATE-WORDS)\n", 60)
+	for _, c := range []struct{ name, swallow, why string }{
+		{"never sent", "all", "Claude Code did not take the message: 2 KB pasted, Enter pressed 15 times"},
+		{"ended on Enter", "exit", "Claude Code ended (exit status 3) while a 2 KB message was pasted into its prompt"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := runShim(t, []string{"FAKE_SWALLOW=" + c.swallow, "FAKE_SENT_WAIT=100ms"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 2)
+			r := out[1]
+			said := fmt.Sprint(r["result"])
+			if r["type"] != "result" || r["is_error"] != true || !strings.HasPrefix(said, Unpastable+c.why) {
+				t.Fatalf("the turn ended %v, want an error beginning %q", out, Unpastable+c.why)
+			}
+			for _, w := range []string{"PRIVATE", "section_test", "diff --git", "Pasted text"} {
+				if strings.Contains(said, w) {
+					t.Errorf("the error tells the message's words (%q): %s", w, said)
+				}
+			}
+		})
+	}
+}
+
 // An image's path sent padded, with no bracketed-paste marks, is taken as
 // the image on a console that drops the marks, as Claude Code takes a read
 // of over 800 characters as a paste; bracketed, it stays words there
@@ -1255,6 +1313,47 @@ func TestShimGoesThroughOnboarding(t *testing.T) {
 	}
 }
 
+// shimNoPrompt is the helper's verdict on a Claude Code that drew no prompt
+// by its caller's deadline.
+const shimNoPrompt = "claude-tui: Claude Code showed no prompt in the "
+
+// shimCaseNotUp is whether a TestShimEndsAtItsCallersDeadline run ended
+// before Claude Code reached what its case is about, and so says nothing
+// of the case: the case's screen isn't in stderr, or the verdict is "no
+// prompt" in a case that expects another. The screen is dumped after the
+// verdict, so a slow start can draw the case's screen in between: the
+// verdict "no prompt", then the trust question below it (#8417).
+func shimCaseNotUp(stderr, why, screen string) bool {
+	return !strings.HasPrefix(why, "showed no prompt") && strings.Contains(stderr, shimNoPrompt) ||
+		screen != "" && !strings.Contains(stderr, screen)
+}
+
+// The verdict and the screen below it, as a full WSL run had them (#8417):
+// run again, not failed; a case that expects "no prompt" isn't run again
+// for it, and one whose screen has its question is judged.
+func TestShimCaseNotUp(t *testing.T) {
+	wd, _ := os.Getwd()
+	const late = "claude-tui: Claude Code showed no prompt in the 3s its caller waits for it: nothing on its screen (0 bytes read); it runs no command, 8 MiB resident\n" +
+		"claude-tui: screen| Accessing workspace:\nclaude-tui: screen| /private/tmp/magpie-trust-fixture\n" +
+		"claude-tui: screen| Yes, I trust this folder\nclaude-tui: screen| Enter to confirm · Esc to cancel\n"
+	trust := "asked whether to trust " + wd + ", not answered in the"
+	for _, c := range []struct {
+		name, stderr, why, screen string
+		want                      bool
+	}{
+		{"no prompt, the trust question drawn after", late, trust, "trust this folder", true},
+		{"the trust question told", "claude-tui: Claude Code " + trust + " 3s its caller waits for it\nclaude-tui: screen| Yes, I trust this folder\n", trust, "trust this folder", false},
+		{"the trust question not drawn", "claude-tui: Claude Code " + trust + " 3s its caller waits for it\nclaude-tui: screen| Accessing workspace:\n", trust, "trust this folder", true},
+		{"no prompt, as its case expects", shimNoPrompt + "3s its caller waits for it\nclaude-tui: screen| Starting up\n", "showed no prompt in the", "Starting up", false},
+		{"no prompt, no /usage panel expected", shimNoPrompt + "3s its caller waits for it\n", "hadn't drawn /usage's panel in the", "", true},
+		{"no /usage panel told", "claude-tui: Claude Code hadn't drawn /usage's panel in the 3s its caller waits for it\n", "hadn't drawn /usage's panel in the", "", false},
+	} {
+		if got := shimCaseNotUp(c.stderr, c.why, c.screen); got != c.want {
+			t.Errorf("%s: not up = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 // A one-off run's caller (a /usage read, a test's "hi") tells the helper
 // when it stops waiting (DeadlineEnv), and the helper ends then on its
 // own, saying what Claude Code hadn't done and what it last drew. Killed
@@ -1304,8 +1403,7 @@ func TestShimEndsAtItsCallersDeadline(t *testing.T) {
 				if err == nil || strings.Contains(out, `"type":"result"`) {
 					t.Fatalf("ended %v, wrote %q", err, out)
 				}
-				notUp := c.screen == "" && strings.Contains(stderr, "claude-tui: Claude Code showed no prompt in the ") ||
-					c.screen != "" && !strings.Contains(stderr, c.screen)
+				notUp := shimCaseNotUp(stderr, c.why, c.screen)
 				if notUp && wait < 12*time.Second {
 					t.Logf("not up in %s, again with %s: %q", wait, 2*wait, stderr)
 					continue

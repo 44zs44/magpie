@@ -539,6 +539,11 @@ func syncOwnFiles(t *Target, noun string, had []SubagentFile, want []ownFile, b 
 				kept = append(kept, f)
 				continue
 			}
+			if ns, _, ok := strings.Cut(f.Name, ":"); ok && noun == "command" && filepath.Base(filepath.Dir(f.Path)) == ns {
+				// a plugin's folder of commands, once empty (a folder
+				// with something in it isn't removed)
+				os.Remove(filepath.Dir(f.Path))
+			}
 			res.changed(id)
 			continue
 		}
@@ -763,6 +768,9 @@ type SubagentAgentView struct {
 	// Asleep is its WSL distro, stopped now: what is ticked for it is
 	// written there the next time the distro runs
 	Asleep string `json:"asleep,omitempty"`
+	// Elsewhere are the other computers it is on, not being on this one
+	// (elsewhere.go)
+	Elsewhere []string `json:"elsewhere,omitempty"`
 	// Skills and MCP: its subagents take skills, servers of their own;
 	// one that doesn't uses all the agent has
 	Skills bool `json:"skills,omitempty"`
@@ -814,6 +822,8 @@ func (l *Library) subagentsView(targets []*Target, asleep []*agent.Agent, of fun
 		}
 		agents = append(agents, av)
 	}
+	// an agent on another computer syncing this library (elsewhere.go)
+	agents = append(agents, elsewhereSubagents(onHere(targets, asleep))...)
 	views := []SubagentView{}
 	for _, s := range l.Subagents {
 		c := *s

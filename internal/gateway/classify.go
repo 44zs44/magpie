@@ -42,9 +42,20 @@ var (
 // classifyTimeout is how long the classifier is given to answer, its
 // provider's failover included. It is Settings' Classifier timeout (#2934:
 // a Kiro subscription's haiku needed more than the 8 seconds it was fixed
-// at), read as each turn asks, in classifyUnit seconds.
+// at), read as each turn asks, in classifyUnit seconds. Each classifier a
+// request asks, the next of a group's list or a nested group's, is given
+// it whole, as the setting says, within classifyAllTimeout (askWaited).
 func classifyTimeout() time.Duration {
 	return settings.Shared().ClassifyWait() / time.Second * classifyUnit
+}
+
+// classifyAllTimeout is the most a request's classifiers are given
+// together, from the first one asked: the most Settings' timeout goes to
+// (ClassifyTimeoutMost), so classifiers that don't answer never hold a
+// turn past the unrouted watch's 2 minutes (heatonz on Discord), however
+// many groups or listed classifiers it goes through.
+func classifyAllTimeout() time.Duration {
+	return settings.ClassifyTimeoutMost * classifyUnit
 }
 
 // classifyUnit is a second of classifyTimeout: a test makes it shorter,
@@ -76,16 +87,23 @@ type before struct {
 	// "" for none
 	Tools string
 	// Images: how many images the user's message comes with (saidImages),
-	// which the classifier is told it is not shown: "what's wrong in this
-	// screenshot" reads as easy by its words alone. Switchyard's judge is
-	// sent the images themselves; magpie's classifier reads text only, so
-	// it costs no image tokens and no image of the user's leaves for it
+	// which the classifier is told: "what's wrong in this screenshot"
+	// reads as easy by its words alone. It is not shown them unless the
+	// group asks for it (Thumb), so by default it costs no image tokens
+	// and no image of the user's leaves for it
 	Images int
+	// Thumb: the first image the message sends inline, made small
+	// (saidThumb), as a data URL, when the group shows its classifier
+	// the image (provider.Group.ClassifyImage); "" otherwise. Shown only
+	// to a classifier asked in words that takes images (classifierSees,
+	// askClassifierIn); one that doesn't is told the count alone. Part
+	// of the question, so of classify's key.
+	Thumb string
 	// Then: how many of the group's classifiers are left to ask after
 	// this one should it not answer (Group.Classifiers). One with others
-	// after it is given part of the request's wait, not all of it, and
-	// no patience for its accounts' rests (askWaited), so the next is
-	// still asked in time. Not part of the question: an answer is the
+	// after it has no patience for its accounts' rests (askChat), so the
+	// next is asked at once. Each is given the whole classifier wait
+	// (askWaited). Not part of the question: an answer is the
 	// same wherever in the list it was asked.
 	Then int
 	// Prompt: the asking group's own instructions for a classifier asked
@@ -163,9 +181,10 @@ type classifyFailure struct {
 type answerError struct{ error }
 
 // waitSpent is a classifier not asked, or cut off before its own wait
-// was out, because the groups above it in the request spent the
-// request's one classifier wait (askWaited): nothing says it is down, so
-// it isn't left to rest for it.
+// was out, because the classifiers asked before it in the request spent
+// what the request's classifiers are given together (askWaited,
+// classifyAllTimeout): nothing says it is down, so it isn't left to rest
+// for it.
 type waitSpent struct{ error }
 
 // effortFailed is a chat classifier that told the message's intent but
@@ -191,11 +210,12 @@ type intentFailed struct{ error }
 
 func (e intentFailed) Unwrap() error { return e.error }
 
-// cutShort is the waitSpent of a classifier given wait, what was left of
-// the request's classifier wait full, that didn't answer in it.
-func cutShort(model string, wait, full time.Duration) error {
-	return waitSpent{fmt.Errorf("%s gave no answer in the %s left of the request's classifier wait of %s, spent by the routing group above or a classifier before it",
-		model, wait.Round(time.Millisecond), full)}
+// cutShort is the waitSpent of a classifier given wait, less than its own
+// because that was what the request had left of classifyAllTimeout, that
+// didn't answer in it.
+func cutShort(model string, wait time.Duration) error {
+	return waitSpent{fmt.Errorf("%s gave no answer in the %s left of the request's classifier wait, the %s its classifiers are given together, spent by the routing group above or a classifier before it",
+		model, wait.Round(time.Millisecond), classifyAllTimeout())}
 }
 
 // classify is ask's answer for the message, from what was asked before
@@ -214,7 +234,7 @@ func classify(ask classifier, held access.Identity, model string, intents []stri
 		rest += "\x00" + strings.Join(held.Accounts, "\x00")
 	}
 	h := sha256.New()
-	h.Write([]byte(model + "\x00" + strings.ToLower(strings.Join(intents, "\x00")) + "\x00" + prev.Intent + "\x00" + prev.Effort + "\x00" + prev.Task + "\x00" + prev.User + "\x00" + prev.Reply + "\x00" + prev.Tools + "\x00" + strconv.Itoa(prev.Images) + "\x00" + prev.Prompt + "\x00" + strconv.FormatBool(effort) + "\x00" + text))
+	h.Write([]byte(model + "\x00" + strings.ToLower(strings.Join(intents, "\x00")) + "\x00" + prev.Intent + "\x00" + prev.Effort + "\x00" + prev.Task + "\x00" + prev.User + "\x00" + prev.Reply + "\x00" + prev.Tools + "\x00" + strconv.Itoa(prev.Images) + "\x00" + prev.Thumb + "\x00" + prev.Prompt + "\x00" + strconv.FormatBool(effort) + "\x00" + text))
 	key := hex.EncodeToString(h.Sum(nil))
 	now := time.Now()
 	classified.Lock()
@@ -476,9 +496,14 @@ func saidImages(req *Request) int {
 }
 
 // imagesNote is what a classifier asked in words is told of the images
-// the message comes with (before.Images), after it; "" for none.
-func imagesNote(n int) string {
+// the message comes with (before.Images), after it, shown the first of
+// them made small (before.Thumb) or not; "" for none.
+func imagesNote(n int, shown bool) string {
 	switch {
+	case n == 1 && shown:
+		return "The message comes with an image, shown after this text, made small.\n\n"
+	case n > 1 && shown:
+		return fmt.Sprintf("The message comes with %d images; the first is shown after this text, made small.\n\n", n)
 	case n == 1:
 		return "The message comes with an image, not shown here.\n\n"
 	case n > 1:
@@ -554,7 +579,7 @@ func classifyBody(model, effort string, intents []string, prev before, text stri
 	b.WriteString("\nThe user's message:\n<message>\n")
 	b.WriteString(text)
 	b.WriteString("\n</message>\n\n")
-	b.WriteString(imagesNote(prev.Images))
+	b.WriteString(imagesNote(prev.Images, prev.Thumb != ""))
 	if strings.TrimSpace(prev.Prompt) == "" {
 		b.WriteString("The number of the kind that fits it best (0 only if none does):")
 	} else {
@@ -562,9 +587,9 @@ func classifyBody(model, effort string, intents []string, prev before, text stri
 	}
 	req := map[string]any{
 		"model": model,
-		"messages": []map[string]string{
+		"messages": []map[string]any{
 			{"role": "system", "content": classifySystem(prev.Prompt)},
-			{"role": "user", "content": b.String()},
+			{"role": "user", "content": classifyContent(b.String(), prev.Thumb)},
 		},
 		"stream":      false,
 		"temperature": 0,
@@ -710,13 +735,18 @@ type chatFailed struct {
 
 // askWaited is the classifier a request's routing groups ask, each
 // question a wait ctx's watch knows of (noteWait): a routing group's
-// decision model is asked before the request's route is begun. Every
-// group the request goes through, nested ones included, shares the one
-// classifier wait Settings gives, from the first one asked: each level
-// given the whole wait held a request through three ruled groups three
-// waits before routing it, past the unrouted watch's 2 minutes (heatonz
-// on Discord, v0.1.2215). A group asked once the wait is spent goes by
-// its own order at once, as for a classifier that didn't answer.
+// decision model is asked before the request's route is begun. Each
+// classifier asked, the next of a group's list or a nested group's, is
+// given the whole wait Settings names (classifyTimeout), as its label
+// says: a first of two given two thirds of it was stopped at 10 of its 15
+// seconds (Yi_timeL on X). Together they are given no more than
+// classifyAllTimeout, from the first one asked: each level given the
+// whole wait with no bound held a request through three ruled groups
+// three waits before routing it, past the unrouted watch's 2 minutes
+// (heatonz on Discord, v0.1.2215). One asked with less than its wait left
+// gets what is left, and isn't rested if it doesn't answer in it
+// (cutShort); one asked once it is spent goes by its group's order at
+// once, as for a classifier that didn't answer.
 func (s *Server) askWaited(ctx context.Context) classifier {
 	var mu sync.Mutex
 	var until time.Time
@@ -735,12 +765,12 @@ func (s *Server) askWaited(ctx context.Context) classifier {
 		mu.Lock()
 		now := time.Now()
 		if until.IsZero() {
-			until = now.Add(classifyTimeout())
+			until = now.Add(classifyAllTimeout())
 		}
 		left := until.Sub(now)
 		mu.Unlock()
 		if left <= 0 {
-			return verdict{}, waitSpent{fmt.Errorf("%s not asked: the request's classifier wait of %s was spent by the routing group above or a classifier before it", model, classifyTimeout())}
+			return verdict{}, waitSpent{fmt.Errorf("%s not asked: the %s the request's classifiers are given together was spent by the routing group above or a classifier before it", model, classifyAllTimeout())}
 		}
 		defer noteWait(ctx, "decision model")()
 		who := access.Identity{Accounts: caller.Accounts, Group: caller.Group}
@@ -748,19 +778,7 @@ func (s *Server) askWaited(ctx context.Context) classifier {
 			who = who.HeldToAgent(OwnAgent, own)
 		}
 		who = who.HeldToGroup(held.Group, held.Accounts)
-		if prev.Then <= 0 {
-			return s.askClassifierIn(left, who, model, intents, prev, effort, text)
-		}
-		// others after it: it has the most of what is left, and they the
-		// rest, so one that hangs still leaves the next time to answer
-		part := left * time.Duration(prev.Then+1) / time.Duration(prev.Then+2)
-		v, err := s.askClassifierIn(part, who, model, intents, prev, effort, text)
-		if errors.As(err, new(waitSpent)) && !errors.As(err, new(effortFailed)) {
-			// no answer in its part is its own failure: rested, so the
-			// next turns ask the next one at once, as for a 502
-			err = fmt.Errorf("%s gave no answer in its %s of the request's classifier wait of %s", model, part.Round(time.Millisecond), classifyTimeout())
-		}
-		return v, err
+		return s.askClassifierIn(min(classifyTimeout(), left), who, model, intents, prev, effort, text)
 	}
 }
 
@@ -804,6 +822,11 @@ func (s *Server) askClassifierIn(wait time.Duration, who access.Identity, model 
 	// a group of decision models: each in turn (decide_group.go)
 	if v, ok, err := s.askDecisionGroup(wait, who, model, intents, prev, effort, text); ok {
 		return v, err
+	}
+	if prev.Thumb != "" && !s.classifierSees(model) {
+		// the group shows its classifier the image, and this one takes
+		// none: told how many there are, as with the group's own off
+		prev.Thumb = ""
 	}
 	var v verdict
 	var ierr, eerr error
@@ -866,13 +889,13 @@ func effortBody(model, effort string, prev before, text string) []byte {
 	b.WriteString("\nThe user's message:\n<message>\n")
 	b.WriteString(text)
 	b.WriteString("\n</message>\n\n")
-	b.WriteString(imagesNote(prev.Images))
+	b.WriteString(imagesNote(prev.Images, prev.Thumb != ""))
 	b.WriteString("The number of the level it needs:")
 	req := map[string]any{
 		"model": model,
-		"messages": []map[string]string{
+		"messages": []map[string]any{
 			{"role": "system", "content": effortPrompt},
-			{"role": "user", "content": b.String()},
+			{"role": "user", "content": classifyContent(b.String(), prev.Thumb)},
 		},
 		"stream":      false,
 		"temperature": 0,
@@ -933,8 +956,8 @@ func (s *Server) askChat(wait time.Duration, spare bool, held access.Identity, m
 	w := httptest.NewRecorder()
 	s.serve(w, r, provider.Chat, body)
 	if ctx.Err() != nil {
-		if full := classifyTimeout(); wait < full {
-			return "", cutShort(model, wait, full)
+		if wait < classifyTimeout() {
+			return "", cutShort(model, wait)
 		}
 		return "", fmt.Errorf("%s gave no answer in %s", model, wait)
 	}

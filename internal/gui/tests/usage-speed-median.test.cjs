@@ -3,8 +3,9 @@
 // their summed counted tokens over their summed whole-request time.
 // Per-reply distributions may accompany the response, but they must not
 // replace the aggregate with a median. Long waits remain in the totals,
-// and Other combines its groups' tokens and time. Every language; no
-// backend, the API is faked.
+// and the Requests ranking has no Other row: every provider, model or agent
+// is a row of its own, those past the chart's colours keeping its grey Other
+// as their swatch. Every language; no backend, the API is faked.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -26,7 +27,8 @@ const GROUPS = [
   // 20 stalled mid-stream, 520,000 over 52,000 s summed: 10
   G("gpt-6.1-sol", 8e6, { calls: 520, timed: 520, ttft_ms: 520000, decode_out: 520000, decode_ms: 52000000, decode_n: 520, rates: { s: { [FAST]: 500, [STALLED]: 20 } } }),
   ...["a", "b", "c", "d", "e"].map((x, i) => G("filler-" + x, 7e6 - i * 1e5)),
-  // Other: three replies at ~300 and two at ~40; their sums, 50 each
+  // past the chart's colours: three replies at ~300 and two at ~40; their
+  // sums, 50 each
   G("small-1", 1000, { timed: 3, ttft_ms: 3000, decode_out: 1500, decode_ms: 30000, decode_n: 3, rates: { s: { [QUICK]: 3 } } }),
   G("small-2", 900, { timed: 2, ttft_ms: 2000, decode_out: 1000, decode_ms: 20000, decode_n: 2, rates: { s: { [SLOW]: 2 } } }),
 ];
@@ -116,10 +118,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert(sol.startsWith(w.tok(10)), "stalled replies stay in the aggregate: " + sol);
           assert((await rk("gpt-6.1-sol").locator(".rk-speed").getAttribute("title")).startsWith(w.measured));
 
-          // Other combines small-1's and small-2's counted tokens and time.
-          const other = p.locator("#ledRank .rk").last();
-          const said = (await other.locator(".rk-speed").textContent()).trim();
-          assert(said.startsWith(w.tok(50)), "Other's speed uses its groups' sums: " + said);
+          // Every model past the chart's colours is its own row: small-1's
+          // three replies and small-2's two each read 50 tok/s over their
+          // whole time.
+          for (const id of ["small-1", "small-2"]) {
+            const said = (await rk(id).locator(".rk-speed").textContent()).trim();
+            assert(said.startsWith(w.tok(50)), id + "'s speed sums its tokens over whole time: " + said);
+          }
 
           // the period's card: the aggregate floor, the measured one under it
           const kpi = p.locator("#ledKpi .blk").nth(4);

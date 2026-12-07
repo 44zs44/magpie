@@ -123,7 +123,7 @@ func libraryCmd(args []string) error {
 		}
 	case "mcp":
 		switch {
-		case len(rest) >= 3 && rest[0] == "add":
+		case len(rest) >= 3 && rest[0] == "add" && !strings.HasPrefix(rest[1], "-"):
 			var cmd, agents []string
 			var o library.ServerOpts
 			if cmd, o, err = library.SplitServerWords(rest[2:]); err != nil {
@@ -281,7 +281,10 @@ func libraryCmd(args []string) error {
 				return nil
 			}
 		case len(rest) == 1 && rest[0] == "update":
-			res, err = library.UpdateSkills()
+			// and the skills a folder taken whole added since (vizmoe42 on X)
+			if res, err = library.UpdateSkills(); err == nil && len(res.Installed) > 0 {
+				fmt.Println(green.Render("✓"), "added from their repositories:", strings.Join(res.Installed, ", "))
+			}
 		case (len(rest) == 2 || len(rest) == 3) && rest[0] == "how":
 			how, agent := rest[1], ""
 			if len(rest) == 3 {
@@ -580,12 +583,13 @@ func libraryStatus() error {
 			}
 		}
 		fmt.Printf("  %s → %s\n", bold.Render("magpie")+muted.Render(" (one server in place of these, at "+v.HubPath+"<agent>)"), on(given))
-		for _, why := range []string{"no-remote", "taken", "own"} {
+		for _, why := range []string{"no-remote", "commands", "taken", "own"} {
 			if len(keep[why]) == 0 {
 				continue
 			}
 			say := map[string]string{
 				"no-remote": "keeps each server's own entry, so its servers stay when it leaves magpie's gateway",
+				"commands":  "runs only servers it starts as a command, so it keeps each server's own entry",
 				"taken":     "a library server is called magpie, so each agent keeps each server's own entry",
 				"own":       "has an MCP server called magpie of its own, so it keeps each server's own entry",
 			}[why]

@@ -21,7 +21,7 @@ import (
 func init() {
 	movers["kiro"] = &mover{
 		pkg:    "@magpie-community/opencode-kiro-auth",
-		min:    "0.1.50", // 0.1.50: with one region enabled its credits are shown once, as the account's, not again as "Credits (us-east-1)" beside them (plugins#1845); the reasons for earlier mins are in this line's git history
+		min:    "0.1.55", // 0.1.55: with two credit regions, plan credits are spent before any region's overage, a window mixing plan and overage counts both, and a usage read the user asks for lists the regions again (plugins#2145); the reasons for earlier mins are in this line's git history
 		agents: []string{"kiro"},
 		out: func() ([]Moving, error) {
 			var out []Moving

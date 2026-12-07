@@ -43,6 +43,13 @@ type Target struct {
 	// SkillsAlso are agents whose skills this one reads as well, as
 	// OpenCode reads Claude Code's.
 	SkillsAlso []string
+	// SameSkills are the other agents whose skills folder is this one's,
+	// links followed, and SameMCP those whose MCP file is this one's
+	// (twins): Antigravity's app and agy, both in ~/.gemini/config. A
+	// skill or server given to one is the other's too, so the library
+	// gives it to all or none (twins.go, ggbr on Discord).
+	SameSkills []string
+	SameMCP    []string
 	// MCPVia is the extension the agent reads its MCP servers through, for
 	// one that has none of its own.
 	MCPVia string
@@ -200,12 +207,25 @@ func targetOf(a *agent.Agent) *Target {
 		t.Agent = &named
 	}
 	switch a.ID {
-	case "claude":
+	case "claude", "cc-haha":
+		// cc-haha, a fork of Claude Code, reads Claude Code's own files
+		// (its CLAUDE_CONFIG_DIR, else ~/.claude, and ~/.claude.json), so
+		// the two are twins; Claude Code's settings.json is Claude Code's
+		//
+		// Orca's chat runs Claude Code on an account Orca manages with its
+		// own CLAUDE_CONFIG_DIR, whose .claude.json Orca adds the user's
+		// servers into on each launch but never takes one out of: the
+		// servers go into those files too, so one taken out here is out of
+		// Orca's chats as well (lx_78654 on Discord). Its skills folder is
+		// a link to this one, its CLAUDE.md imports this one and its
+		// settings.json follows this one (agent.OrcaClaudeConfigs)
 		d := claudeDir()
 		t.Instructions = filepath.Join(d, "CLAUDE.md")
-		t.MCP = &mcpFile{Path: claudeJSON(), Format: fmtClaude}
+		t.MCP = &mcpFile{Path: claudeJSON(), Format: fmtClaude, Also: agent.OrcaClaudeConfigs(h)}
 		t.Skills = filepath.Join(d, "skills")
-		t.Settings = filepath.Join(d, "settings.json")
+		if a.ID == "claude" {
+			t.Settings = filepath.Join(d, "settings.json")
+		}
 	case "codex":
 		d := codexDir()
 		t.Instructions = filepath.Join(d, "AGENTS.md")
@@ -319,6 +339,19 @@ func targetOf(a *agent.Agent) *Target {
 		// its own agent folder (agent.muDir): Pi's AGENTS.override.md, else
 		// the first there is of AGENTS.md, AGENTS.MD, CLAUDE.md and
 		// CLAUDE.MD, its mcp.json (Pi's own MCP servers) and its skills
+		d := a.Dir
+		t.Instructions = firstThere(d, "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
+		t.Override = filepath.Join(d, "AGENTS.override.md")
+		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp.json"), Format: fmtPiNative}
+		t.Skills = filepath.Join(d, "skills")
+	case "feynman":
+		// Feynman runs its bundled Pi 1.7.0 on its own agent folder
+		// (agent.feynmanDir; Companion-Inc/feynman src/pi/runtime.ts).
+		// Its --system-prompt replaces Pi's preamble only: Pi still adds
+		// AGENTS.override.md, else the first there is of AGENTS.md,
+		// AGENTS.MD, CLAUDE.md and CLAUDE.MD (dist/core/resource-loader.js,
+		// system-prompt.js), and reads its mcp.json (extensions/mcp/
+		// config.js) and its skills
 		d := a.Dir
 		t.Instructions = firstThere(d, "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
 		t.Override = filepath.Join(d, "AGENTS.override.md")
@@ -771,6 +804,13 @@ func targetOf(a *agent.Agent) *Target {
 		t.MCP = &mcpFile{Path: filepath.Join(a.Dir, liveAgentMCP), Format: fmtLiveAgent}
 		t.Skills = filepath.Join(a.Dir, "skills")
 		t.Copy = true
+	case "claude-science":
+		// Claude Science's daemon finds its skills in its org's folder
+		// and runs the servers of local-mcp.json, both where its
+		// config.toml puts them (science.go); it skips a skill that is a
+		// link, so it gets copies, and a config it can't read is one
+		// magpie writes nothing by
+		scienceTarget(t, h, filepath.Join(h, ".claude-science"), nil)
 	case "pi-desktop":
 		// PI-Desktop's host reads its user-wide MCP servers, a file each,
 		// from servers and its skills from skills in $PI_DESKTOP_AGENTS_DIR,
@@ -849,6 +889,21 @@ func setOmpTarget(t *Target, a *agent.Agent) {
 	t.SharedToo = since(ompVersionFor(a), ompSharedSince)
 }
 
+// scienceTarget gives t Claude Science's skills and servers for the home
+// folder h, as the daemon there finds them (sciencePlaces). While where
+// they are can't be told, nothing is written and each sync says why, at
+// the places it has with no config.toml, for the agent to be listed.
+func scienceTarget(t *Target, h, dir string, linux func(string) string) {
+	skills, mcp, err := sciencePlaces(h, dir, linux)
+	if err != nil {
+		t.Unreached = err
+		skills, mcp = filepath.Join(dir, "skills"), filepath.Join(dir, "mcp", scienceMCP)
+	}
+	t.MCP = &mcpFile{Path: mcp, Format: fmtScience}
+	t.Skills = skills
+	t.Copy = true
+}
+
 // firstThere is the first of names in dir that is there, as an agent that
 // reads only the first of them finds it; the first name when none is.
 func firstThere(dir string, names ...string) string {
@@ -908,7 +963,8 @@ var pluginMCP = map[string]mcpFormat{
 	"alma": fmtAlma, "antigravity": fmtAntigravity, "claude": fmtClaude,
 	"cline": fmtCline, "codex": fmtCodex, "commandcode": fmtCommandCode,
 	"copilot": fmtCopilot, "crush": fmtCrush, "cursor": fmtCursor,
-	"devin": fmtDevin, "gemini": fmtGemini, "goose": fmtGoose, "grok": fmtGrok,
+	"devin": fmtDevin, "freehand": fmtFreehand, "gemini": fmtGemini,
+	"goose": fmtGoose, "grok": fmtGrok,
 	"hermes": fmtHermes, "kimi": fmtKimi, "omp": fmtOmp, "opencode": fmtOpenCode,
 	"zed": fmtZed,
 }
@@ -997,6 +1053,12 @@ func wslTargetOf(a *agent.Agent) *Target {
 		t.Override = filepath.Join(d, "AGENTS.override.md")
 		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp.json"), Format: fmtPiNative}
 		t.Skills = filepath.Join(d, "skills")
+	case "feynman":
+		d := j(h, ".feynman", "agent")
+		t.Instructions = firstThere(d, "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
+		t.Override = filepath.Join(d, "AGENTS.override.md")
+		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp.json"), Format: fmtPiNative}
+		t.Skills = filepath.Join(d, "skills")
 	case "gemini":
 		// as targetOf's, under the distro's home
 		d := j(h, ".gemini")
@@ -1033,6 +1095,16 @@ func wslTargetOf(a *agent.Agent) *Target {
 		if filepath.Base(a.Dir) == ".kimi-code" {
 			t.Instructions = filepath.Join(a.Dir, "AGENTS.md")
 		}
+	case "claude-science":
+		// its folder is the distro's ~/.claude-science (agent.scienceInWSL);
+		// a path its config.toml names is the distro's
+		scienceTarget(t, h, j(h, ".claude-science"), func(p string) string {
+			o, err := agent.WSLLocal(a, p)
+			if err != nil && t.Unreached == nil {
+				t.Unreached = err
+			}
+			return o
+		})
 	case "goose":
 		// its config.yaml is the distro's ~/.config/goose's; the skills it
 		// reads first are the distro's ~/.agents/skills, which aren't
@@ -1264,6 +1336,7 @@ func targetsAsleepNow(gone bool) ([]*Target, []*agent.Agent) {
 	}
 	agySharedBoth(out)
 	readsWith(out)
+	sameWith(out)
 	for _, t := range out {
 		if t.Agent.WSL != "" {
 			keepShape(t)
@@ -1356,10 +1429,11 @@ func takesCopies(id string) bool { return id == "trae-cn" }
 // Pi from after Pi 0.54 (its oldest on npm is 0.74.0), reads it as Pi
 // does (core/package-manager.js, userAgentsSkillsDir, @code-yeongyu/senpi
 // 2026.5.13). ZCode reads it beside ~/.zcode/skills (#4987). mu is Pi
-// 1.4.0 (core/package-manager.ts, qybaihe/mu b71cd18). oi reads it
+// 1.4.0 (core/package-manager.ts, qybaihe/mu b71cd18), Feynman's bundled
+// Pi 1.7.0 too (core/package-manager.js). oi reads it
 // before its own folder, a skill there by a name in both giving way
 // (src/skills.zig, egoist/oi 83bb6e91).
-var readsShared = []string{"codex", "gemini", "opencode", "deveco", "crush", "dsh", "ds-bot", "commandcode", "devin", "droid", "cline", "grok", "kigi", "grok-app", "fx", "alma", "kimi", "omo", "zcode", "mu", "oi"}
+var readsShared = []string{"codex", "gemini", "opencode", "deveco", "crush", "dsh", "ds-bot", "commandcode", "devin", "droid", "cline", "grok", "kigi", "grok-app", "fx", "alma", "kimi", "omo", "zcode", "mu", "feynman", "oi"}
 
 // ownFolderToo are the readers of ~/.agents/skills that are read by
 // something else too that reads their own folder alone, so each library
@@ -1523,6 +1597,11 @@ func Takes(q, kind string) (string, error) {
 	if kind == "mcp" && a.WSL == "" && isRemote(a.ID) && targetByID(a.ID) == nil {
 		return a.ID, nil
 	}
+	// one on another computer syncing this library (elsewhere.go) is
+	// given it there, when that computer told of a place for it
+	if a.WSL == "" && elsewhereTakes(a.ID, kind) && targetByID(a.ID) == nil {
+		return a.ID, nil
+	}
 	// an app found by its program alone (Kiro CLI), or by its own folder
 	// (TRAE CN), that isn't here: told so, not recorded and then given
 	// nothing, as Targets leaves it out
@@ -1533,6 +1612,13 @@ func Takes(q, kind string) (string, error) {
 	// recorded and then given nothing ("every agent already has it")
 	if a.CLIMissing() {
 		return "", fmt.Errorf("%s's CLI isn't installed here; nothing reads its %s until it is installed again%s", a.Name, what, takenBy(kind, what))
+	}
+	// Selecting a WSL target is a user action: wait for wsl.exe's complete
+	// running list so a busy Windows host does not call a live distro stopped
+	// after the page's short probe timed out. A stopped distro still follows
+	// the queued asleep path below.
+	if a.WSL != "" {
+		agent.WSLRunsAsked(a.WSL)
 	}
 	t := targetOf(a)
 	var has bool

@@ -29,6 +29,7 @@
   let asking = null;     // { pkg, op }: a remove or switch-off waiting on the user's yes
   let checking = false;  // Check for updates: npm being asked now (a spec: that plugin's own Check)
   let checked = null;    // ...and what it said: { at, by: spec → check }
+  let upProg = 0;        // Update all: the share of its plugins done (watchUpdate)
   let shown = "";
 
   const SEARCH = "M7 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M10 10l3 3";
@@ -65,6 +66,10 @@
   };
   const lang = () => (document.documentElement.lang || "en").slice(0, 2);
   const summary = (l) => l.summary?.[lang()] || l.summary?.en || l.npm?.description || "";
+  // a listing's summary in the GUI's language when it has none in it
+  // (aboutIn, plugins/library/abouts.js); a folder's or a git plugin's
+  // words may be the user's own, and stay as they are
+  const sumIn = (p, l) => (l.summary?.[lang()] || !l.github && (isPath(l.package) || isGit(l.package)) ? p : window.aboutIn?.(p, l.name, summary(l)) || p);
   const count = (n) => n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k" : String(n || 0);
   // a repository tagged magpie-plugin is installed by whichever spec
   // names it (github:owner/repo, its page's or a git URL), never by its
@@ -79,7 +84,8 @@
   // a git one is out of date when its repository is at another commit than
   // the one installed, whatever its version (ARNO); a short sha names the full one
   const sameCommit = (a, b) => !!a && !!b && (a.length > b.length ? a.startsWith(b) : b.startsWith(a));
-  const gitBehind = (e) => isGit(e.spec) && !!e.commit && !!e.head && !sameCommit(e.commit, e.head);
+  const gitBehind = (e) => isGit(e.spec) && !!e.commit
+    && (e.pin ? !sameCommit(e.commit, e.pin) : !!e.head && !sameCommit(e.commit, e.head));
   // the providers a plugin signs in to, as the add sheet knows them
   const subsOf = (pkg) => (providers?.plugins || []).filter((x) => name(x.spec) === pkg);
   // as the Add sheet names it
@@ -141,7 +147,7 @@
   function merge() {
     for (const l of listings || []) if (npm[l.package]) l.npm = npm[l.package];
     for (const e of mine?.plugins || []) if (onNPM(e.spec) && npm[name(e.spec)]?.version) e.latest = npm[name(e.spec)].version;
-    for (const e of mine?.plugins || []) if (isGit(e.spec) && heads[e.spec]) e.head = heads[e.spec];
+    for (const e of mine?.plugins || []) if (isGit(e.spec) && !e.pin && heads[e.spec]) e.head = heads[e.spec];
   }
   async function loadMine() {
     try {
@@ -185,15 +191,24 @@
       tagged = tagged || [];
     }
   }
-  async function loadListings() {
+  // the list read some time ago, at once; when the server is reading a
+  // newer one (stale), asked again with w(ait), and the page redrawn with
+  // it, unless it is the same, and npm asked of the plugins it adds.
+  // listSeen is the list as the server gave it: merge adds npm's answers
+  // to the page's own. A failed ask again leaves the list as it was
+  let listSeen;
+  async function loadListings(w) {
     try {
-      const r = await api("plugins/listings");
+      const r = await api("plugins/listings?wait=" + (w || ""));
+      if (listSeen === (listSeen = JSON.stringify(r.listings)) && w) return;
       listings = r.listings || [];
       failedList = "";
+      if (r.stale && !w) loadListings(1);
     } catch (e) {
-      failedList = e.message;
+      if (!w) failedList = e.message;
     }
     merge();
+    if (w) drawBody(), askNPM(1);
   }
   // what npm says of the plugins suggested and those installed: drawn
   // when it comes, never waited on
@@ -201,13 +216,17 @@
   let npmAnswered = false; // npm was asked once: no downloads then means none to rank by
   let countsGone = false; // plugincounts.js didn't load: no magpie counts to wait for
   let weekPicks;
-  async function askNPM(only) {
+  // w(ait): what npm said some time ago was given while npm is asked
+  // again (the answer marked stale), and its newer answer, a version
+  // published since, is waited for and drawn
+  async function askNPM(only, w) {
     const names = [...new Set([...(listings || []).map((l) => l.package), ...(mine?.plugins || []).filter((e) => onNPM(e.spec)).map((e) => name(e.spec))])]
       .filter((n) => !only || !npm[n]);
     if (!names.length) { if (!npmAnswered) { npmAnswered = true; drawBody(); } return; }
     try {
-      const r = await api("plugins/npm?names=" + encodeURIComponent(names.join(",")));
+      const r = await api("plugins/npm?wait=" + (w || "") + "&names=" + encodeURIComponent(names.join(",")));
       Object.assign(npm, r.npm || {});
+      if (r.stale && !w) askNPM(0, 1);
     } catch {}
     npmAnswered = true;
     merge();
@@ -267,7 +286,7 @@
   // pluginsBack: the window back on this page (app.js load, on focus or
   // shown again). What's installed and its sign-ins are read again, with
   // npm's newest versions of the installed ones as the server kept them
-  // (an hour; Check for updates asks npm now), at most every 15 s, and
+  // (ten minutes; Check for updates asks npm now), at most every 15 s, and
   // drawn only when something changed. Never while the reader is mid-way:
   // an action or a check running, an editor or a question open, a menu or
   // a dialog up, a field of the page being typed in.
@@ -384,10 +403,27 @@
     }, 1000);
   }
 
+  // Update all goes through the plugins one after another: asked how far
+  // it has gone each half second, the banner's bottom edge fills by the
+  // plugins done (chen on Discord)
+  async function watchUpdate() {
+    upProg = 0;
+    while (busy.get("*") === "update") {
+      const p = await api("plugins/progress").catch(() => null);
+      if (busy.get("*") !== "update") break;
+      if (p?.total > 0) {
+        upProg = p.done / p.total;
+        const f = $("#view-plugins .pm-prog i");
+        if (f) f.style.transform = `scaleX(${upProg})`;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
   async function act(pkg, op, body, done) {
     if (busy.size && op !== "off") return;
     busy.set(pkg, op);
     draw();
+    if (pkg === "*" && op === "update") watchUpdate();
     try {
       await api("plugins/" + op, body);
       busy.delete(pkg);
@@ -658,7 +694,7 @@
     if (l.github) c.classList.add("gh");
     const go = actionFor(l.package, l.name, l);
     top.append(logo(l.icon || l.npm?.icon, false, kindOf(l)), who, go);
-    const sum = el("p", "pm-sum", summary(l));
+    const sum = sumIn(el("p", "pm-sum", summary(l)), l);
     const meta = el("div", "pm-meta");
     meta.append(kindChip(kindOf(l), l.kind === "hooks" && "Request hook"));
     if (l.own) {
@@ -830,7 +866,7 @@
     more.type = "button";
     more.onclick = (ev) => { ev.stopPropagation(); detail(l); };
     acts.append(actionFor(l.package, l.name, l), more);
-    box.append(el("div", "pm-eyebrow", t("Today's pick")), top, el("p", "pm-hsum", summary(l)), stats, acts);
+    box.append(el("div", "pm-eyebrow", t("Today's pick")), top, sumIn(el("p", "pm-hsum", summary(l)), l), stats, acts);
     return box;
   }
   function rankList(title, note, list, line) {
@@ -1001,6 +1037,7 @@
   // place: the field is never taken out of the page, or a key an IME
   // commits while it is out lands twice (#1055)
   const headBox = el("div", "lib-head pm-head");
+  headRoom.observe(headBox);
   const find = el("label", "pm-find");
   const q = el("input");
   q.type = "search";
@@ -1342,6 +1379,12 @@
       up.disabled = busy.size > 0 || checking;
       up.onclick = () => act("*", "update", {}, () => status(t("Plugins updated"), "ok"));
       bar.append(up);
+      if (busy.get("*") === "update") {
+        const prog = el("span", "pm-prog"), f = el("i");
+        f.style.transform = `scaleX(${upProg})`;
+        prog.append(f);
+        bar.append(prog);
+      }
       body.append(bar);
       const ns = outdated.filter((e) => onNPM(e.spec)).map((e) => name(e.spec));
       if (ns.length) cload().then(() => window.pmChanges?.ask(ns)).then((f) => f && drawBody());
@@ -1398,14 +1441,16 @@
     if (e.version) nm.append(el("span", "pm-ver", "v" + e.version));
     // a git one's commit says which of its repository's it is
     if (isGit(e.spec) && e.commit) {
-      const c = el("span", "pm-ver", e.commit);
-      c.title = t("The commit of {repo} installed", { repo: e.spec });
+      const c = el("span", "pm-ver", e.pin ? t("Pinned to {commit}", { commit: e.pin.slice(0, 7) }) : e.commit);
+      c.title = e.pin ? t("Pinned to {commit}", { commit: e.pin }) : t("The commit of {repo} installed", { repo: e.spec });
       nm.append(c);
     }
     const ck = checked?.by[e.spec];
     if (gitBehind(e)) {
       const c = el("span", "pm-chip up", t("New commits"));
-      c.title = t("{have} installed, {repo} is at {head}", { have: e.commit, repo: e.spec, head: e.head });
+      c.title = e.pin
+        ? t("Pinned to {commit}; {have} installed", { commit: e.pin, have: e.commit })
+        : t("{have} installed, {repo} is at {head}", { have: e.commit, repo: e.spec, head: e.head });
       nm.append(c);
     } else if (e.latest && e.version && newer(e.latest, e.version)) {
       const c = el("span", "pm-chip up", t("v{v} out", { v: e.latest }));
@@ -1452,7 +1497,11 @@
     if (e.tools?.length) nm.append(kindChip("tl"));
     if (e.page) nm.append(kindChip("pg"));
     if (e.panels?.length) nm.append(kindChip("pn"));
-    if (e.providers?.length || !(e.gatewayOnly || e.middlewareOnly || e.inMagpieOnly || e.isAgent || toolsOnly || (mw && !e.isMiddleware) || (ag && !e.isAgent))) nm.append(kindChip("pv"));
+    // a page or panels that are all it is, or a page whose module is its
+    // page's service (isPage, as Discover reads it: NG_shiyu on X): no
+    // Provider chip, no "signs in to nothing", a page's glyph
+    const pg = (e.inMagpieOnly || e.isPage) && (e.page || e.panels?.length);
+    if (e.providers?.length || !(e.gatewayOnly || e.middlewareOnly || e.inMagpieOnly || pg || e.isAgent || toolsOnly || (mw && !e.isMiddleware) || (ag && !e.isAgent))) nm.append(kindChip("pv"));
     who.append(nm);
     const subs = subsOf(pkg);
     const sub = el("div", "sub");
@@ -1484,7 +1533,7 @@
         else if (!x.signedIn && subs.some((y) => y.signedIn)) s.title = t("{name} is a subscription of its own; {other} works without it", { name: nx, other: subName(subs.find((y) => y.signedIn)) });
         sub.append(s);
       }
-    } else if ((mw || ag || gw || e.isGateway || toolsOnly || (e.page || e.panels?.length) && e.inMagpieOnly) && !e.providers.length) {
+    } else if ((mw || ag || gw || e.isGateway || toolsOnly || pg) && !e.providers.length) {
       // only middleware, a request hook, an agent, tools, a page or panels: its own line says what it does
     } else if (clashes.length && !e.providers.length) {
       // its own line below says whose it is
@@ -1508,7 +1557,7 @@
     if (!ask && onNPM(e.spec) && e.latest && newer(e.latest, e.version)) who.append(window.pmChanges?.fold(pkg, e.version, e.latest, newer) || "");
     // the plugin's own picture (package.json's magpie.icon) before its
     // first provider's, which a plugin of several gives each its own (#1775)
-    r.append(logo(l?.icon || l?.npm?.icon || e.icon || subs[0]?.icon || ag?.icon, false, e.middlewareOnly ? "mw" : e.isAgent && !e.isMiddleware && !e.providers.length ? "ag" : e.inMagpieOnly && (e.page || e.panels?.length) && !e.isAgent && !e.isMiddleware ? "pg" : toolsOnly && !e.page && !mw && !ag ? "tl" : ""), who);
+    r.append(logo(l?.icon || l?.npm?.icon || e.icon || subs[0]?.icon || ag?.icon, false, e.middlewareOnly ? "mw" : e.isAgent && !e.isMiddleware && !e.providers.length ? "ag" : pg && !e.isAgent && !e.isMiddleware ? "pg" : toolsOnly && !e.page && !mw && !ag ? "tl" : ""), who);
     const val = el("div", "val");
     const b = busy.get(pkg) || busy.get(e.spec);
     // npm's newer version, or a git one's repository at a newer commit
@@ -1973,10 +2022,13 @@
     ed.append(hd);
     const main = el("div", "pm-dbody");
     const sum = summary(l);
-    if (sum) main.append(el("p", "pm-dsum", sum));
+    if (sum) main.append(sumIn(el("p", "pm-dsum", sum), l));
     const facts = el("div", "pm-facts");
     const fact = (k, v) => { if (!v) return; const f = el("div", "pm-fact"); f.append(el("span", "k", k), typeof v === "string" ? el("span", "v", v) : v); facts.append(f); };
-    fact(t("Version"), l.npm?.version && "v" + l.npm.version);
+    // the version installed, else npm's (L_8ang on X: a folder plugin's
+    // page showed none)
+    const ver = entryOf(l.package)?.version || l.npm?.version;
+    fact(t("Version"), ver && "v" + ver);
     fact(t("Downloads"), l.npm?.weekly ? t("{n}/week", { n: count(l.npm.weekly) }) : "");
     if (l.github) fact(t("Stars"), count(l.github.stars));
     fact(t("License"), l.npm?.license);
